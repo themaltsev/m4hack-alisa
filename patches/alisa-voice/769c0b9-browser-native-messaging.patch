@@ -1,0 +1,975 @@
+From 769c0b9edc136d1838177005937265c0768aa438 Mon Sep 17 00:00:00 2001
+From: Aleksandr Maltsev <47543995+themaltsev@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 18:04:08 +0300
+Subject: [PATCH] fix: restore Chromium native messaging bridge
+
+---
+ alisa_cli/accounts.py                         |   6 +-
+ alisa_cli/login_browser.py                    |   5 +-
+ alisa_cli/runtime.py                          |   9 +-
+ engines/bridge/bridge.py                      |   5 +-
+ engines/bridge/browser_control.py             |   7 +-
+ engines/bridge/browser_extension.py           | 181 +++++++--
+ engines/bridge/browser_native_control.py      | 350 ++++++++++++++----
+ engines/bridge/browser_native_host.py         |  18 +-
+ engines/bridge/browser_worker.js              |  53 ++-
+ engines/bridge/tests/test_native_messaging.py |  22 +-
+ tests/test_browser_native_launch.py           |  96 +++++
+ 11 files changed, 640 insertions(+), 112 deletions(-)
+ create mode 100644 tests/test_browser_native_launch.py
+
+diff --git a/alisa_cli/accounts.py b/alisa_cli/accounts.py
+index 9805571..45441fa 100644
+--- a/alisa_cli/accounts.py
++++ b/alisa_cli/accounts.py
+@@ -3,7 +3,7 @@ from pathlib import Path
+ from .state import HOME,ROOT,write_private
+ from .ssh import Station,check_result
+ from .errors import PublicError
+-from .runtime import NATIVE,TOOLS,stop,status,bridge_env
++from .runtime import NATIVE,TOOLS,stop,status,bridge_env,bridge_browser_profile
+ from .login_browser import close_profile,open_window,SignInWatcher
+ from .dependencies import require_login_tools
+ from . import ui
+@@ -83,7 +83,7 @@ def install_session(config,candidate,destination):
+ def login(config,change=False):
+     require_login_tools()
+     native=config['mode']=='native';folder=HOME/config['mode']
+-    profile=folder/'browser-profile' if native else HOME/'bridge/runtime/browser-profile'
++    profile=folder/'browser-profile' if native else bridge_browser_profile()
+     destination=folder/'session.json';folder.mkdir(parents=True,exist_ok=True,mode=0o700)
+     canonical=profile
+     if change:profile=folder/('login-profile-'+str(time.time_ns()))
+@@ -151,7 +151,7 @@ def logout(config):
+             from .runtime import start
+             start(config)
+     else:stop(config)
+-    profile=HOME/config['mode']/'browser-profile' if native else HOME/'bridge/runtime/browser-profile'
++    profile=HOME/config['mode']/'browser-profile' if native else bridge_browser_profile()
+     close_profile(profile)
+     if profile.exists():shutil.rmtree(profile)
+     (HOME/config['mode']/'session.json').unlink(missing_ok=True)
+diff --git a/alisa_cli/login_browser.py b/alisa_cli/login_browser.py
+index 7f5fb51..bc40406 100644
+--- a/alisa_cli/login_browser.py
++++ b/alisa_cli/login_browser.py
+@@ -130,8 +130,11 @@ def open_window(profile,proxy=None):
+         return open_browser(profile,proxy)
+     profile=Path(profile).resolve()
+     if not os.environ.get('DISPLAY'):raise RuntimeError('Для входа нужен рабочий стол Linux')
+-    chromium=shutil.which('chromium')
++    chromium=os.environ.get('ALISA_CHROMIUM_BIN') or shutil.which('chromium') or shutil.which('chromium-browser')
+     if not chromium:raise RuntimeError('Установите Chromium для однократного входа')
++    try:version=subprocess.run([chromium,'--version'],capture_output=True,text=True,timeout=10,check=False)
++    except (OSError,subprocess.TimeoutExpired):raise RuntimeError('Не удалось проверить установленный Chromium') from None
++    if version.returncode or not version.stdout.startswith('Chromium '):raise RuntimeError('Для Alisa Voice требуется Chromium, не Google Chrome')
+     existing=profile_pid(profile)
+     if existing is not None:
+         raw=(PROC/str(existing)/'cmdline').read_bytes().replace(b'\0',b' ')
+diff --git a/alisa_cli/runtime.py b/alisa_cli/runtime.py
+index f00082a..bd9c73b 100644
+--- a/alisa_cli/runtime.py
++++ b/alisa_cli/runtime.py
+@@ -1,4 +1,5 @@
+ import json,os,shlex,subprocess,sys,time
++from pathlib import Path
+ from .state import HOME,ROOT,load,save,write_private,command_file
+ from .ssh import Station,check_result
+ from .errors import PublicError
+@@ -6,8 +7,14 @@ from .firmware import supports_lighting
+ NATIVE='/data/opt/alisa-standalone'
+ TOOLS='/data/opt/alisa-cli'
+ 
++def bridge_browser_profile():
++    configured=os.environ.get('ALISA_BRIDGE_BROWSER_PROFILE')
++    if configured:return Path(configured).expanduser().resolve()
++    return (HOME.parent/'alisa-voice-chromium/bridge/runtime/browser-profile').resolve()
++
+ def bridge_env(config):
+-    env={**os.environ,'ALISA_BRIDGE_STATE':str(HOME/'bridge/runtime'),'ALICE_MICROPHONE_SOURCE':'vqe',
++    env={**os.environ,'ALISA_BRIDGE_STATE':str(HOME/'bridge/runtime'),
++         'ALISA_BRIDGE_BROWSER_PROFILE':str(bridge_browser_profile()),'ALICE_MICROPHONE_SOURCE':'vqe',
+          'ALICE_LED_STYLE':config['led'],'ALICE_AUDIO_FOCUS_MODE':'native'}
+     env.pop('ALISA_SSH_CONFIG',None)
+     host,ssh_config=Station(config).configure_bridge()
+diff --git a/engines/bridge/bridge.py b/engines/bridge/bridge.py
+index c895834..0e3c4e8 100644
+--- a/engines/bridge/bridge.py
++++ b/engines/bridge/bridge.py
+@@ -25,6 +25,7 @@ from packet_audio import PacketEncoder, sender_socket
+ 
+ ROOT = Path(__file__).resolve().parent
+ STATE_DIR = Path(os.environ.get('ALISA_BRIDGE_STATE', str(Path.home() / '.local/state/alisa-voice/bridge')))
++BROWSER_PROFILE = Path(os.environ.get('ALISA_BRIDGE_BROWSER_PROFILE', str(STATE_DIR / 'browser-profile'))).expanduser()
+ STATE_FILE = STATE_DIR / 'state.json'
+ BROWSER_STATE = STATE_DIR / 'browser.json'
+ REMOTE = '/data/opt/alice-voice'
+@@ -255,7 +256,7 @@ def close_browser() -> None:
+         browser = json.loads(BROWSER_STATE.read_text())
+         pid = int(browser['pid'])
+         args = Path(f'/proc/{pid}/cmdline').read_bytes()
+-        if str(STATE_DIR / 'browser-profile').encode() in args:
++        if str(BROWSER_PROFILE).encode() in args:
+             os.kill(pid, signal.SIGTERM)
+     except (FileNotFoundError, ValueError, KeyError, ProcessLookupError):
+         pass
+@@ -272,7 +273,7 @@ def open_browser() -> None:
+ 
+ def dedicated_browser_streams(kind: str) -> list[dict]:
+     """Inspect only streams owned by the dedicated browser profile."""
+-    profile = str(STATE_DIR / 'browser-profile').encode()
++    profile = str(BROWSER_PROFILE).encode()
+     entries = json.loads(command('pactl', '-f', 'json', 'list', kind))
+     owned = []
+     for entry in entries:
+diff --git a/engines/bridge/browser_control.py b/engines/bridge/browser_control.py
+index 4f07e03..0a73585 100644
+--- a/engines/bridge/browser_control.py
++++ b/engines/bridge/browser_control.py
+@@ -11,7 +11,8 @@ from pathlib import Path
+ from urllib.parse import urlsplit
+ from uuid import UUID
+ 
+-from bridge import BROWSER_STATE, MIC_SOURCE, SPEAKER, STATE_DIR, ROOT, close_browser
++from bridge import BROWSER_PROFILE, BROWSER_STATE, MIC_SOURCE, SPEAKER, STATE_DIR, ROOT, close_browser
++from browser_extension import resolve_chromium
+ 
+ CONVERSATION = STATE_DIR / 'conversation.json'
+ 
+@@ -95,7 +96,7 @@ class Browser:
+             await self.close()
+         close_browser()
+         await self.start_display()
+-        profile = STATE_DIR / 'browser-profile'
++        profile = BROWSER_PROFILE
+         profile.mkdir(parents=True, mode=0o700, exist_ok=True)
+         child_read, parent_write = os.pipe()
+         parent_read, child_write = os.pipe()
+@@ -112,7 +113,7 @@ class Browser:
+         with (STATE_DIR / 'browser.log').open('ab') as log:
+             self.proc = subprocess.Popen(
+                 [sys.executable, '-c', wrapper, str(child_read), str(child_write),
+-                 shutil.which('chromium'), f'--user-data-dir={profile}',
++                 resolve_chromium()[0], f'--user-data-dir={profile}',
+                  '--remote-debugging-pipe', '--no-first-run', '--no-default-browser-check',
+                  '--ozone-platform=x11',
+                  '--window-size=1100,850', '--new-window', self.last_url],
+diff --git a/engines/bridge/browser_extension.py b/engines/bridge/browser_extension.py
+index 01e511d..a08849a 100644
+--- a/engines/bridge/browser_extension.py
++++ b/engines/bridge/browser_extension.py
+@@ -1,24 +1,163 @@
+-"""Generate the owner-only extension and its standard Native Messaging host."""
+-import base64,hashlib,json,os,shlex,sys
++"""Build and validate Alisa Voice's private Chromium extension transport."""
++import base64
++import hashlib
++import json
++import os
++import shlex
++import shutil
++import stat
++import subprocess
++import sys
++import tempfile
+ from pathlib import Path
+ 
+-PUBLIC_KEY='MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAuQhKniyaT0bbJ+oZeF0XqlUyzO6g0toG7ezYOmCJfwwST36cHqx18/90DMsCO3A7kYHNQyJyamlQBSqO0uRhh1o5S/IccQPSILppl9RFoXxl1hC2D0zmYqfFCSBENFs3a6c885dF7k8u93uIe9j8el4Non0BdOoHPHyc3MRMwbpSbNc1l/YTN6sAmh1euTfSexdbnkLcbfFHMA8+HbeT3I7TMLcssbvzia0hr/myLVFk3UAbmTaLOyytGQdhSmBYQ7EeyDPhSlpo3v0ceylEiX8uUe+Fni5wyTwyVNzJit1XxxrMQU6i1NER/prxtqgfmKohtFpf98a2xKcgK07edQIDAQAB'
+-
+-def prepare(profile,root):
+-    profile=Path(profile);folder=profile/'alisa-browser-control'
+-    folder.mkdir(parents=True,exist_ok=True,mode=0o700);folder.chmod(0o700)
+-    public=base64.b64decode(PUBLIC_KEY)
+-    extension_id=''.join(chr(ord('a')+int(n,16)) for n in hashlib.sha256(public).hexdigest()[:32])
+-    manifest={'manifest_version':3,'name':'Alisa Voice local control','version':'1.0.0','key':PUBLIC_KEY,
+-        'permissions':['nativeMessaging','tabs','debugger','scripting','contentSettings'],
+-        'host_permissions':['https://chatgpt.com/*'],'background':{'service_worker':'worker.js'}}
+-    (folder/'manifest.json').write_text(json.dumps(manifest))
+-    (folder/'worker.js').write_bytes((Path(root)/'browser_worker.js').read_bytes())
+-    launcher=folder/'native-host'
+-    launcher.write_text('#!/bin/sh\nexec '+shlex.quote(sys.executable)+' '+shlex.quote(str(Path(root)/'browser_native_host.py'))+' "$@"\n')
+-    launcher.chmod(0o700)
+-    host={'name':'local.alisa_voice','description':'Alisa Voice private local browser transport',
+-          'path':str(launcher),'type':'stdio','allowed_origins':['chrome-extension://'+extension_id+'/']}
+-    hosts=profile/'NativeMessagingHosts';hosts.mkdir(exist_ok=True,mode=0o700)
+-    destination=hosts/'local.alisa_voice.json';destination.write_text(json.dumps(host));destination.chmod(0o600)
++PUBLIC_KEY = 'MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAuQhKniyaT0bbJ+oZeF0XqlUyzO6g0toG7ezYOmCJfwwST36cHqx18/90DMsCO3A7kYHNQyJyamlQBSqO0uRhh1o5S/IccQPSILppl9RFoXxl1hC2D0zmYqfFCSBENFs3a6c885dF7k8u93uIe9j8el4Non0BdOoHPHyc3MRMwbpSbNc1l/YTN6sAmh1euTfSexdbnkLcbfFHMA8+HbeT3I7TMLcssbvzia0hr/myLVFk3UAbmTaLOyytGQdhSmBYQ7EeyDPhSlpo3v0ceylEiX8uUe+Fni5wyTwyVNzJit1XxxrMQU6i1NER/prxtqgfmKohtFpf98a2xKcgK07edQIDAQAB'
++HOST_NAME = 'local.alisa_voice'
++
++
++def extension_id():
++    public = base64.b64decode(PUBLIC_KEY, validate=True)
++    digest = hashlib.sha256(public).hexdigest()[:32]
++    return ''.join(chr(ord('a') + int(value, 16)) for value in digest)
++
++
++def resolve_chromium():
++    """Return the installed non-branded Chromium executable and its version."""
++    override = os.environ.get('ALISA_CHROMIUM_BIN')
++    candidates = [override] if override else [shutil.which('chromium'), shutil.which('chromium-browser')]
++    binary = next((value for value in candidates if value), None)
++    if not binary:
++        raise RuntimeError('chromium_missing')
++    path = Path(binary).expanduser().resolve()
++    # Debian/Mint's /usr/bin/chromium is a wrapper that may alter command
++    # line visibility and flags; invoke the packaged ELF directly when present.
++    packaged = Path('/usr/lib/chromium/chromium')
++    if path == Path('/usr/bin/chromium') and packaged.is_file():
++        path = packaged
++    if not path.is_file() or not os.access(path, os.X_OK):
++        raise RuntimeError('chromium_binary_not_executable')
++    try:
++        result = subprocess.run([str(path), '--version'], capture_output=True, text=True,
++                                timeout=10, check=False)
++    except (OSError, subprocess.TimeoutExpired):
++        raise RuntimeError('chromium_version_check_failed') from None
++    version = (result.stdout or result.stderr).strip().splitlines()
++    if result.returncode or not version:
++        raise RuntimeError('chromium_version_check_failed')
++    version = version[0][:160]
++    if not version.startswith('Chromium '):
++        raise RuntimeError('chromium_unbranded_build_required')
++    return str(path), version
++
++
++def native_host_manifest_dir(browser='chromium', profile=None):
++    """Return Chromium's per-profile Native Messaging registry directory."""
++    if browser != 'chromium':
++        raise ValueError('unsupported_browser_for_native_messaging')
++    # This Chromium build checks the selected --user-data-dir first, followed
++    # by its system registry; keeping the host here isolates Alisa's profile.
++    if profile is None:
++        raise ValueError('browser_profile_required_for_native_messaging')
++    return Path(profile).expanduser().resolve() / 'NativeMessagingHosts'
++
++
++def _private_write(path, data, mode):
++    path = Path(path)
++    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
++    path.parent.chmod(0o700)
++    descriptor, temporary = tempfile.mkstemp(prefix='.' + path.name + '.', dir=path.parent)
++    try:
++        os.fchmod(descriptor, mode)
++        with os.fdopen(descriptor, 'wb') as stream:
++            stream.write(data)
++            stream.flush()
++            os.fsync(stream.fileno())
++        os.replace(temporary, path)
++    finally:
++        if os.path.exists(temporary):
++            os.unlink(temporary)
++
++
++def prepare(profile, root, registration_dir=None):
++    """Create the fixed-ID extension and register its host for Chromium."""
++    profile = Path(profile).expanduser().resolve()
++    root = Path(root).resolve()
++    profile.mkdir(parents=True, exist_ok=True, mode=0o700)
++    profile.chmod(0o700)
++    folder = profile / 'alisa-browser-control'
++    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
++    folder.chmod(0o700)
++
++    extension = {
++        'manifest_version': 3,
++        'name': 'Alisa Voice local control',
++        # Bump when replacing the service worker so persistent profiles don't
++        # keep Chromium's cached worker from the previous bridge release.
++        'version': '1.0.1',
++        'key': PUBLIC_KEY,
++        'permissions': ['nativeMessaging', 'tabs', 'debugger', 'scripting', 'contentSettings'],
++        'host_permissions': ['https://chatgpt.com/*'],
++        'background': {'service_worker': 'worker.js'},
++    }
++    _private_write(folder / 'manifest.json', json.dumps(extension).encode(), 0o600)
++    _private_write(folder / 'worker.js', (root / 'browser_worker.js').read_bytes(), 0o600)
++
++    launcher = folder / 'native-host'
++    launcher_text = ('#!/bin/sh\nexec ' + shlex.quote(sys.executable) + ' ' +
++                     shlex.quote(str(root / 'browser_native_host.py')) + ' "$@"\n')
++    _private_write(launcher, launcher_text.encode(), 0o700)
++    host = {
++        'name': HOST_NAME,
++        'description': 'Alisa Voice private local browser transport',
++        'path': str(launcher),
++        'type': 'stdio',
++        'allowed_origins': ['chrome-extension://' + extension_id() + '/'],
++    }
++    directory = Path(registration_dir) if registration_dir is not None else profile / 'NativeMessagingHosts'
++    destination = directory / (HOST_NAME + '.json')
++    _private_write(destination, json.dumps(host).encode(), 0o600)
+     return folder
++
++
++def validate_registration(extension_path, manifest_path):
++    """Fail closed on mismatched ID, permissions, registration, or file modes."""
++    extension_path = Path(extension_path).resolve()
++    manifest_path = Path(manifest_path).resolve()
++    extension = json.loads((extension_path / 'manifest.json').read_text())
++    host = json.loads(manifest_path.read_text())
++    expected_id = extension_id()
++    expected_origin = 'chrome-extension://' + expected_id + '/'
++    executable = Path(host.get('path', ''))
++    if extension.get('key') != PUBLIC_KEY:
++        raise RuntimeError('extension_public_key_mismatch')
++    if 'nativeMessaging' not in extension.get('permissions', []):
++        raise RuntimeError('extension_native_messaging_permission_missing')
++    if host.get('name') != HOST_NAME or host.get('type') != 'stdio':
++        raise RuntimeError('native_host_manifest_invalid')
++    if not executable.is_absolute():
++        raise RuntimeError('native_host_path_not_absolute')
++    if not executable.is_file() or not os.access(executable, os.X_OK):
++        raise RuntimeError('native_host_executable_missing')
++    host_stat = executable.stat()
++    manifest_stat = manifest_path.stat()
++    directory_stat = manifest_path.parent.stat()
++    if host_stat.st_uid != os.getuid() or stat.S_IMODE(host_stat.st_mode) & 0o077:
++        raise RuntimeError('native_host_permissions_invalid')
++    if manifest_stat.st_uid != os.getuid() or stat.S_IMODE(manifest_stat.st_mode) & 0o077:
++        raise RuntimeError('native_host_manifest_permissions_invalid')
++    if directory_stat.st_uid != os.getuid() or stat.S_IMODE(directory_stat.st_mode) & 0o077:
++        raise RuntimeError('native_host_registry_permissions_invalid')
++    if host.get('allowed_origins') != [expected_origin]:
++        raise RuntimeError('native_host_allowed_origin_mismatch')
++    if manifest_path.name != HOST_NAME + '.json':
++        raise RuntimeError('native_host_manifest_filename_invalid')
++    return {
++        'manifest': str(manifest_path),
++        'executable': str(executable),
++        'extension_id': expected_id,
++        'native_messaging_permission': True,
++        'allowed_origin_valid': True,
++        'manifest_mode': oct(stat.S_IMODE(manifest_stat.st_mode)),
++        'registry_mode': oct(stat.S_IMODE(directory_stat.st_mode)),
++        'host_mode': oct(stat.S_IMODE(host_stat.st_mode)),
++    }
+diff --git a/engines/bridge/browser_native_control.py b/engines/bridge/browser_native_control.py
+index 3b9e1d1..591be7f 100644
+--- a/engines/bridge/browser_native_control.py
++++ b/engines/bridge/browser_native_control.py
+@@ -1,77 +1,301 @@
+-"""Ordinary Chromium controlled through its owner-installed local extension."""
+-import asyncio,contextlib,json,os,secrets,shutil,subprocess,tempfile
++"""Chromium controlled through Alisa Voice's private Native Messaging extension."""
++import asyncio
++import contextlib
++import json
++import os
++import secrets
++import subprocess
++import tempfile
++import time
+ from pathlib import Path
++
+ from browser_control import Browser as PipeBrowser
+-from browser_extension import prepare
+-from bridge import BROWSER_STATE,MIC_SOURCE,SPEAKER,STATE_DIR,ROOT,close_browser
++from browser_extension import (HOST_NAME, extension_id, native_host_manifest_dir,
++                               prepare, resolve_chromium, validate_registration)
++from bridge import (BROWSER_PROFILE, BROWSER_STATE, MIC_SOURCE, SPEAKER, STATE_DIR,
++                    ROOT, close_browser)
++
++
++def _failure_hint(log_text):
++    value = log_text.lower()
++    if '--load-extension' in value and ('not allowed' in value or 'ignoring' in value):
++        return 'chromium_ignored_load_extension'
++    if "can't find manifest for native messaging host" in value:
++        return 'native_host_not_registered_for_chromium'
++    if 'specified native messaging host not found' in value or 'host name not found' in value:
++        return 'native_host_not_registered_for_chromium'
++    if 'access to the specified native messaging host is forbidden' in value:
++        return 'native_host_allowed_origin_rejected'
++    if 'failed to start native messaging host' in value:
++        return 'native_host_failed_to_start'
++    if 'error when communicating with the native messaging host' in value:
++        return 'native_host_protocol_error'
++    return 'native_messaging_handshake_timeout'
++
+ 
+ class Browser(PipeBrowser):
+-    async def launch(self):
+-        if self.proc and self.proc.poll() is None:return
+-        if self.proc:await self.close()
+-        close_browser();await self.start_display()
+-        profile=getattr(self,'profile',STATE_DIR/'browser-profile');profile.mkdir(parents=True,exist_ok=True,mode=0o700)
+-        extension=prepare(profile,ROOT)
+-        self.native_folder=tempfile.TemporaryDirectory(prefix='alisa-browser-')
+-        path=Path(self.native_folder.name)/'control.sock';token=secrets.token_hex(32)
+-        connected=asyncio.get_running_loop().create_future()
+-        self.native_stream=None
+-        async def accept(reader,writer):
++    def _record_diagnostic(self, details):
++        path = STATE_DIR / 'browser-diagnostic.json'
++        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
++        path.parent.chmod(0o700)
++        temporary = path.with_suffix('.json.new')
++        temporary.write_text(json.dumps(details, ensure_ascii=False, indent=2) + '\n')
++        temporary.chmod(0o600)
++        temporary.replace(path)
++
++    def _read_launch_log(self, log_path, offset):
++        try:
++            with log_path.open('rb') as stream:
++                stream.seek(offset)
++                return stream.read().decode(errors='replace')[-32768:]
++        except OSError:
++            return ''
++
++    async def launch(self, require_chatgpt=True):
++        if self.proc and self.proc.poll() is None:
++            return
++        if self.proc:
++            await self.close()
++        close_browser()
++        await self.start_display()
++
++        profile = Path(getattr(self, 'profile', BROWSER_PROFILE)).expanduser().resolve()
++        profile.mkdir(parents=True, exist_ok=True, mode=0o700)
++        profile.chmod(0o700)
++        manifest_dir = Path(getattr(self, 'native_host_dir',
++                                    native_host_manifest_dir('chromium', profile)))
++        extension = None
++        diagnostic = {
++            'attempted_at': time.time(),
++            'browser': {'requested': 'chromium'},
++            'profile': str(profile),
++            'extension': {'load_extension_flag': True},
++            'native_messaging': {'browser': 'chromium',
++                                 'manifest': str(manifest_dir / (HOST_NAME + '.json'))},
++            'sandbox_disabled': False,
++            'connected': False,
++        }
++        try:
++            binary, version = resolve_chromium()
++            diagnostic['browser'].update({'binary': binary, 'version': version})
++            extension = prepare(profile, ROOT, manifest_dir)
++            diagnostic['extension'].update({'path': str(extension), 'id': extension_id()})
++            registration = validate_registration(extension, manifest_dir / (HOST_NAME + '.json'))
++            diagnostic['native_messaging'].update(registration)
++        except (OSError, ValueError, RuntimeError) as error:
++            diagnostic['failure_code'] = str(error).split(':', 1)[0][:96] or 'browser_preflight_failed'
++            self._record_diagnostic(diagnostic)
++            raise RuntimeError(diagnostic['failure_code']) from None
++
++        self.native_folder = tempfile.TemporaryDirectory(prefix='alisa-browser-')
++        socket_path = Path(self.native_folder.name) / 'control.sock'
++        token = secrets.token_hex(32)
++        loop = asyncio.get_running_loop()
++        connected = loop.create_future()
++        self.native_stream = None
++        self.native_handshake_error = None
++        expected_origin = 'chrome-extension://' + extension_id() + '/'
++
++        async def receive(reader, writer, channel_fd):
+             try:
+-                hello=json.loads(await asyncio.wait_for(reader.readline(),3))
+-                if not secrets.compare_digest(hello.get('hello',''),token) or connected.done():writer.close();return
+-                self.native_stream=writer
+-                self.writer=writer.get_extra_info('socket').dup().detach()
+-                self.transport=writer.transport
+-                async def receive():
+-                    try:
+-                        while True:
+-                            item=json.loads((await reader.readuntil(b'\0'))[:-1])
+-                            future=self.pending.pop(item.get('id'),None)
+-                            if future and not future.done():
+-                                if 'error' in item:future.set_exception(RuntimeError(item['error'].get('message','Browser command failed')))
+-                                else:future.set_result(item.get('result',{}))
+-                    except (EOFError,OSError,ValueError):
+-                        for future in list(self.pending.values()):
+-                            if not future.done():future.set_exception(RuntimeError('Dedicated browser closed'))
+-                        self.pending.clear()
+-                self.reader_task=asyncio.create_task(receive());connected.set_result(True)
+-            except (OSError,ValueError,asyncio.TimeoutError):writer.close()
+-        self.native_server=await asyncio.start_unix_server(accept,path=str(path),limit=2*1024*1024);path.chmod(0o600)
+-        env={**os.environ,'PULSE_SOURCE':MIC_SOURCE,'PULSE_SINK':SPEAKER,'DISPLAY':self.display_name,
+-             'XAUTHORITY':str(self.authority),'XDG_SESSION_TYPE':'x11','ALISA_BROWSER_SOCKET':str(path),'ALISA_BROWSER_TOKEN':token}
+-        env.pop('WAYLAND_DISPLAY',None)
+-        with (STATE_DIR/'browser.log').open('ab') as log:
+-            self.proc=subprocess.Popen([shutil.which('chromium'),'--user-data-dir='+str(profile),
+-                '--load-extension='+str(extension),'--ozone-platform=x11','--no-first-run','--no-default-browser-check',
+-                '--window-size=1100,850','--new-window',self.last_url],env=env,stdin=subprocess.DEVNULL,stdout=log,stderr=log,start_new_session=True)
+-        BROWSER_STATE.write_text(json.dumps({'pid':self.proc.pid,'profile':str(profile),'background':True,'display':self.display_name,'transport':'native-messaging'})+'\n');BROWSER_STATE.chmod(0o600)
+-        try:await asyncio.wait_for(connected,15)
+-        except asyncio.TimeoutError:raise RuntimeError('Local browser extension did not connect') from None
++                while True:
++                    item = json.loads((await reader.readuntil(b'\0'))[:-1])
++                    future = self.pending.pop(item.get('id'), None)
++                    if future and not future.done():
++                        if 'error' in item:
++                            future.set_exception(RuntimeError(
++                                item['error'].get('message', 'Browser command failed')))
++                        else:
++                            future.set_result(item.get('result', {}))
++            except (asyncio.IncompleteReadError, asyncio.LimitOverrunError,
++                    OSError, ValueError):
++                for future in list(self.pending.values()):
++                    if not future.done():
++                        future.set_exception(RuntimeError('Native Messaging connection closed'))
++                self.pending.clear()
++            finally:
++                if self.native_stream is writer:
++                    self.native_stream = None
++                    self.transport = None
++                    if self.writer == channel_fd:
++                        with contextlib.suppress(OSError):
++                            os.close(channel_fd)
++                        self.writer = None
++                if not writer.is_closing():
++                    writer.close()
++
++        async def accept(reader, writer):
++            channel_fd = None
++            try:
++                hello = json.loads(await asyncio.wait_for(reader.readline(), 3))
++                if not secrets.compare_digest(str(hello.get('hello', '')), token):
++                    self.native_handshake_error = 'native_host_authentication_failed'
++                    writer.close()
++                    return
++                if hello.get('origin') != expected_origin:
++                    self.native_handshake_error = 'native_host_origin_mismatch'
++                    writer.close()
++                    return
++                if self.native_stream and self.native_stream is not writer:
++                    previous = self.native_stream
++                    previous.close()
++                    with contextlib.suppress(OSError):
++                        await previous.wait_closed()
++                    old_task = self.reader_task
++                    if old_task and old_task is not asyncio.current_task() and not old_task.done():
++                        with contextlib.suppress(asyncio.CancelledError):
++                            await old_task
++                channel = writer.get_extra_info('socket')
++                if channel is None:
++                    self.native_handshake_error = 'native_host_socket_unavailable'
++                    writer.close()
++                    return
++                channel_fd = channel.dup().detach()
++                self.native_stream = writer
++                self.writer = channel_fd
++                self.transport = writer.transport
++                self.reader_task = asyncio.create_task(receive(reader, writer, channel_fd))
++                self.native_handshake_error = None
++                if not connected.done():
++                    connected.set_result(True)
++            except (OSError, ValueError, asyncio.TimeoutError,
++                    asyncio.IncompleteReadError, json.JSONDecodeError):
++                if channel_fd is not None:
++                    with contextlib.suppress(OSError):
++                        os.close(channel_fd)
++                writer.close()
++
++        self.native_server = await asyncio.start_unix_server(
++            accept, path=str(socket_path), limit=2 * 1024 * 1024)
++        socket_path.chmod(0o600)
++        env = {
++            **os.environ,
++            'PULSE_SOURCE': MIC_SOURCE,
++            'PULSE_SINK': SPEAKER,
++            'DISPLAY': self.display_name,
++            'XAUTHORITY': str(self.authority),
++            'XDG_SESSION_TYPE': 'x11',
++            'ALISA_BROWSER_SOCKET': str(socket_path),
++            'ALISA_BROWSER_TOKEN': token,
++        }
++        env.pop('WAYLAND_DISPLAY', None)
++        args = [binary, '--user-data-dir=' + str(profile), '--load-extension=' + str(extension),
++                '--ozone-platform=x11', '--no-first-run', '--no-default-browser-check',
++                '--enable-logging=stderr', '--log-level=1', '--window-size=1100,850',
++                '--new-window', self.last_url]
++        log_path = STATE_DIR / 'browser.log'
++        STATE_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
++        STATE_DIR.chmod(0o700)
++        log_offset = log_path.stat().st_size if log_path.exists() else 0
++        try:
++            with log_path.open('ab') as log:
++                os.chmod(log_path, 0o600)
++                self.proc = subprocess.Popen(args, env=env, stdin=subprocess.DEVNULL,
++                                             stdout=log, stderr=log, start_new_session=True)
++        except (OSError, ValueError) as error:
++            diagnostic['failure_code'] = 'chromium_start_failed'
++            diagnostic['start_error_type'] = type(error).__name__
++            self._record_diagnostic(diagnostic)
++            raise RuntimeError('chromium_start_failed') from None
++
++        executable = None
++        try:
++            executable = os.readlink(f'/proc/{self.proc.pid}/exe')
++        except OSError:
++            pass
++        diagnostic['browser']['running_executable'] = executable
++        diagnostic['launch'] = {
++            'user_data_dir': str(profile),
++            'load_extension_flag': True,
++            'sandbox_disabled': False,
++            'argv_flags': ['--user-data-dir', '--load-extension', '--ozone-platform=x11'],
++        }
++        BROWSER_STATE.write_text(json.dumps({
++            'pid': self.proc.pid,
++            'profile': str(profile),
++            'binary': binary,
++            'version': version,
++            'executable': executable,
++            'extension_id': extension_id(),
++            'native_host_manifest': str(manifest_dir / (HOST_NAME + '.json')),
++            'background': True,
++            'display': self.display_name,
++            'transport': 'native-messaging',
++        }) + '\n')
++        BROWSER_STATE.chmod(0o600)
++        try:
++            await asyncio.wait_for(connected, 15)
++        except asyncio.TimeoutError:
++            log_text = self._read_launch_log(log_path, log_offset)
++            if self.proc.poll() is not None:
++                failure = 'chromium_exited_before_native_connect'
++                diagnostic['browser']['exit_code'] = self.proc.returncode
++            else:
++                failure = self.native_handshake_error or _failure_hint(log_text)
++            diagnostic['failure_code'] = failure
++            diagnostic['browser_log'] = str(log_path)
++            self._record_diagnostic(diagnostic)
++            raise RuntimeError(failure) from None
++
++        diagnostic['connected'] = True
++        diagnostic['native_messaging']['origin_validated'] = True
++        diagnostic['native_messaging']['bidirectional_channel'] = True
++        self._record_diagnostic(diagnostic)
++        if not require_chatgpt:
++            return
+         for _ in range(30):
+-            targets=await self.command('Target.getTargets')
+-            page=next((t for t in targets.get('targetInfos',[]) if t['url'].startswith('https://chatgpt.com')),None)
++            targets = await self.command('Target.getTargets')
++            page = next((target for target in targets.get('targetInfos', [])
++                         if target.get('url', '').startswith('https://chatgpt.com')), None)
+             if page:
+-                self.session=(await self.command('Target.attachToTarget',{'targetId':page['targetId']}))['sessionId'];return
++                self.session = (await self.command(
++                    'Target.attachToTarget', {'targetId': page['targetId']}))['sessionId']
++                return
+             await asyncio.sleep(.3)
+-        raise RuntimeError('ChatGPT page did not open')
++        diagnostic['failure_code'] = 'chatgpt_page_not_open'
++        self._record_diagnostic(diagnostic)
++        raise RuntimeError('chatgpt_page_not_open')
+ 
+-    async def command(self,method,params=None,page=False):
+-        if method=='Browser.close':
+-            if self.proc and self.proc.poll() is None:self.proc.terminate()
++    async def command(self, method, params=None, page=False):
++        if method == 'Browser.close':
++            if self.proc and self.proc.poll() is None:
++                self.proc.terminate()
+             return {}
+-        self.sequence+=1;key=self.sequence
+-        request={'id':key,'method':method,'params':params or {}}
+-        if page:request['sessionId']=self.session
+-        future=asyncio.get_running_loop().create_future();self.pending[key]=future
++        if self.writer is None:
++            raise RuntimeError('native_messaging_disconnected')
++        self.sequence += 1
++        key = self.sequence
++        request = {'id': key, 'method': method, 'params': params or {}}
++        if page:
++            request['sessionId'] = self.session
++        future = asyncio.get_running_loop().create_future()
++        self.pending[key] = future
+         try:
+-            os.write(self.writer,json.dumps(request).encode()+b'\0')
+-            return await asyncio.wait_for(future,40 if method=='Target.attachToTarget' else 20)
+-        finally:self.pending.pop(key,None)
++            payload = memoryview(json.dumps(request).encode() + b'\0')
++            while payload:
++                written = os.write(self.writer, payload)
++                payload = payload[written:]
++            return await asyncio.wait_for(future, 40 if method == 'Target.attachToTarget' else 20)
++        finally:
++            self.pending.pop(key, None)
+ 
+     async def close(self):
+-        try:await super().close()
++        try:
++            await super().close()
+         finally:
+-            if getattr(self,'native_server',None):self.native_server.close();await self.native_server.wait_closed();self.native_server=None
+-            if getattr(self,'native_stream',None):self.native_stream.close();self.native_stream=None
+-            if getattr(self,'native_folder',None):self.native_folder.cleanup();self.native_folder=None
++            if getattr(self, 'native_server', None):
++                self.native_server.close()
++                await self.native_server.wait_closed()
++                self.native_server = None
++            if getattr(self, 'native_stream', None):
++                self.native_stream.close()
++                with contextlib.suppress(OSError):
++                    await self.native_stream.wait_closed()
++                self.native_stream = None
++            if getattr(self, 'writer', None) is not None:
++                with contextlib.suppress(OSError):
++                    os.close(self.writer)
++                self.writer = None
++            if getattr(self, 'native_folder', None):
++                self.native_folder.cleanup()
++                self.native_folder = None
+diff --git a/engines/bridge/browser_native_host.py b/engines/bridge/browser_native_host.py
+index 10b36ce..cb488f8 100644
+--- a/engines/bridge/browser_native_host.py
++++ b/engines/bridge/browser_native_host.py
+@@ -5,17 +5,25 @@ import json,os,socket,struct,sys,threading
+ def main():
+     path=os.environ.get('ALISA_BROWSER_SOCKET');token=os.environ.get('ALISA_BROWSER_TOKEN')
+     if not path or not token:return 1
++    origin=sys.argv[1] if len(sys.argv)>1 else ''
+     channel=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM);channel.connect(path)
+-    channel.sendall((json.dumps({'hello':token})+'\n').encode())
++    channel.sendall((json.dumps({'hello':token,'origin':origin})+'\n').encode())
++    def read_exact(length):
++        value=bytearray()
++        while len(value)<length:
++            chunk=os.read(0,length-len(value))
++            if not chunk:return None
++            value.extend(chunk)
++        return bytes(value)
+     def incoming():
+         try:
+             while True:
+-                header=sys.stdin.buffer.read(4)
+-                if len(header)!=4:break
++                header=read_exact(4)
++                if header is None:break
+                 length=struct.unpack('=I',header)[0]
+                 if not 0<length<=1024*1024:break
+-                raw=sys.stdin.buffer.read(length)
+-                if len(raw)!=length:break
++                raw=read_exact(length)
++                if raw is None:break
+                 value=json.loads(raw);channel.sendall(json.dumps(value).encode()+b'\0')
+         except (OSError,ValueError):pass
+         finally:
+diff --git a/engines/bridge/browser_worker.js b/engines/bridge/browser_worker.js
+index 2e214d9..5c8f4ba 100644
+--- a/engines/bridge/browser_worker.js
++++ b/engines/bridge/browser_worker.js
+@@ -1,5 +1,44 @@
+-const host = chrome.runtime.connectNative('local.alisa_voice');
+ const attached = new Set();
++let host = null;
++let reconnectTimer = null;
++let reconnectDelay = 250;
++
++function scheduleReconnect() {
++  if (reconnectTimer !== null) return;
++  const delay = reconnectDelay;
++  reconnectDelay = Math.min(reconnectDelay * 2, 5000);
++  reconnectTimer = setTimeout(() => {
++    reconnectTimer = null;
++    connectNative();
++  }, delay);
++}
++
++function connectNative() {
++  if (host !== null || reconnectTimer !== null) return;
++  try {
++    const port = chrome.runtime.connectNative('local.alisa_voice');
++    host = port;
++    port.onMessage.addListener(request => {
++      reconnectDelay = 250;
++      void dispatch(port, request);
++    });
++    port.onDisconnect.addListener(() => {
++      const reason = chrome.runtime.lastError?.message || 'host disconnected';
++      console.warn('Alisa Voice Native Messaging disconnected:', reason);
++      if (host === port) host = null;
++      scheduleReconnect();
++    });
++  } catch (error) {
++    console.warn('Alisa Voice Native Messaging could not start:', String(error.message || error));
++    host = null;
++    scheduleReconnect();
++  }
++}
++
++connectNative();
++chrome.runtime.onStartup.addListener(connectNative);
++chrome.runtime.onInstalled.addListener(connectNative);
++
+ async function target(tabId) {
+   const tab = await chrome.tabs.get(Number(tabId));
+   if (new URL(tab.url).origin !== 'https://chatgpt.com') throw new Error('Unexpected browser origin');
+@@ -43,9 +82,11 @@ async function execute(request) {
+   await attach(tabId);
+   return await chrome.debugger.sendCommand({tabId}, request.method, params);
+ }
+-host.onMessage.addListener(async request => {
+-  try { host.postMessage({id:request.id,result:await execute(request)}); }
+-  catch (error) { host.postMessage({id:request.id,error:{message:String(error.message).slice(0,200)}}); }
+-});
++async function dispatch(port, request) {
++  try { port.postMessage({id:request.id,result:await execute(request)}); }
++  catch (error) {
++    try { port.postMessage({id:request.id,error:{message:String(error.message).slice(0,200)}}); }
++    catch (_) {}
++  }
++}
+ chrome.debugger.onDetach.addListener(source=>attached.delete(source.tabId));
+-host.onDisconnect.addListener(()=>{});
+diff --git a/engines/bridge/tests/test_native_messaging.py b/engines/bridge/tests/test_native_messaging.py
+index 0892b8b..13a200f 100644
+--- a/engines/bridge/tests/test_native_messaging.py
++++ b/engines/bridge/tests/test_native_messaging.py
+@@ -1,34 +1,42 @@
+ """Exercise actual Native Messaging framing without a browser or credentials."""
+ import json,os,socket,struct,subprocess,sys,tempfile,unittest
+ from pathlib import Path
+-from browser_extension import prepare
++from browser_extension import extension_id, prepare, validate_registration
+ ROOT=Path(__file__).resolve().parents[1]
+ 
+ class NativeMessaging(unittest.TestCase):
+  def test_private_manifest_allows_only_our_extension(self):
+   with tempfile.TemporaryDirectory() as folder:
+-   profile=Path(folder)/'profile';extension=prepare(profile,ROOT)
++   profile=Path(folder)/'profile';registration=Path(folder)/'config/chromium/NativeMessagingHosts'
++   extension=prepare(profile,ROOT,registration)
+    manifest=json.loads((extension/'manifest.json').read_text())
+-   host=json.loads((profile/'NativeMessagingHosts/local.alisa_voice.json').read_text())
++   host_path=registration/'local.alisa_voice.json';host=json.loads(host_path.read_text())
+    self.assertEqual(manifest['host_permissions'],['https://chatgpt.com/*'])
++   self.assertIn('nativeMessaging',manifest['permissions'])
+    self.assertNotIn('externally_connectable',manifest)
+    self.assertEqual(len(host['allowed_origins']),1)
+-   self.assertRegex(host['allowed_origins'][0],r'^chrome-extension://[a-p]{32}/$')
++   self.assertEqual(host['allowed_origins'],['chrome-extension://'+extension_id()+'/'])
++   report=validate_registration(extension,host_path)
++   self.assertTrue(report['native_messaging_permission'])
++   self.assertTrue(report['allowed_origin_valid'])
++   self.assertTrue(Path(report['executable']).is_absolute())
+    self.assertEqual(extension.stat().st_mode&0o777,0o700)
+-   self.assertEqual((profile/'NativeMessagingHosts/local.alisa_voice.json').stat().st_mode&0o777,0o600)
++   self.assertEqual(host_path.stat().st_mode&0o777,0o600)
++   self.assertEqual(registration.stat().st_mode&0o777,0o700)
+  def test_real_stdio_transport_preserves_frames_and_rejects_oversize(self):
+   with tempfile.TemporaryDirectory() as folder:
+    path=str(Path(folder)/'control.sock')
+    with socket.socket(socket.AF_UNIX) as server:
+     server.bind(path);server.listen();server.settimeout(5)
+-    process=subprocess.Popen([sys.executable,str(ROOT/'browser_native_host.py')],
++    origin='chrome-extension://'+extension_id()+'/'
++    process=subprocess.Popen([sys.executable,str(ROOT/'browser_native_host.py'),origin],
+      env={**os.environ,'ALISA_BROWSER_SOCKET':path,'ALISA_BROWSER_TOKEN':'fixture-token'},stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+     try:
+      channel,_=server.accept()
+      with channel:
+       channel.settimeout(5);hello=b''
+       while not hello.endswith(b'\n'):hello+=channel.recv(1)
+-      self.assertEqual(json.loads(hello),{'hello':'fixture-token'})
++      self.assertEqual(json.loads(hello),{'hello':'fixture-token','origin':origin})
+       raw=json.dumps({'id':7,'method':'Runtime.evaluate'}).encode()+b'\0';channel.sendall(raw[:3]);channel.sendall(raw[3:])
+       length=struct.unpack('=I',process.stdout.read(4))[0]
+       self.assertEqual(json.loads(process.stdout.read(length)),{'id':7,'method':'Runtime.evaluate'})
+diff --git a/tests/test_browser_native_launch.py b/tests/test_browser_native_launch.py
+new file mode 100644
+index 0000000..3de19bc
+--- /dev/null
++++ b/tests/test_browser_native_launch.py
+@@ -0,0 +1,96 @@
++"""Real, isolated Chromium/Native Messaging test; never starts the audio bridge."""
++import asyncio
++import json
++import os
++import shutil
++import sys
++import tempfile
++import time
++import unittest
++from pathlib import Path
++from unittest.mock import patch
++
++ROOT = Path(__file__).resolve().parents[1]
++BRIDGE_DIR = ROOT / 'engines' / 'bridge'
++sys.path.insert(0, str(BRIDGE_DIR))
++
++from browser_native_control import Browser
++import browser_control
++import browser_native_control
++from browser_extension import extension_id
++
++
++REQUIRED = all(shutil.which(name) for name in ('chromium', 'Xvfb', 'xauth'))
++
++
++@unittest.skipUnless(REQUIRED, 'Native Chromium and virtual display dependencies are required')
++class BrowserNativeLaunch(unittest.IsolatedAsyncioTestCase):
++    async def test_roundtrip_reconnect_and_browser_restart(self):
++        with tempfile.TemporaryDirectory(prefix='alisa-native-test-') as folder:
++            root = Path(folder)
++            state = root / 'state'
++            profile = root / 'profile'
++            registry = profile / 'NativeMessagingHosts'
++            state.mkdir(mode=0o700)
++            browser = Browser()
++            browser.profile = profile
++            browser.native_host_dir = registry
++            browser.last_url = 'about:blank'
++
++            with patch.object(browser_native_control, 'STATE_DIR', state), \
++                 patch.object(browser_native_control, 'BROWSER_STATE', state / 'browser.json'), \
++                 patch.object(browser_native_control, 'close_browser'), \
++                 patch.object(browser_control, 'STATE_DIR', state):
++                try:
++                    try:
++                        await browser.launch(require_chatgpt=False)
++                    except RuntimeError as error:
++                        log = state / 'browser.log'
++                        detail = log.read_text(errors='replace')[-6000:] if log.exists() else ''
++                        self.fail(f'{error}; chromium log tail: {detail}')
++                    for cycle in range(2):
++                        self.assertIsNotNone(browser.proc)
++                        self.assertIsNone(browser.proc.poll())
++                        command_line = Path(f'/proc/{browser.proc.pid}/cmdline').read_bytes().split(b'\0')
++                        flattened = b' '.join(command_line)
++                        self.assertIn(b'--load-extension=' + os.fsencode(profile / 'alisa-browser-control'), flattened)
++                        self.assertIn(b'--user-data-dir=' + os.fsencode(profile), flattened)
++                        self.assertNotIn(b'--no-sandbox', flattened)
++
++                        response = await browser.command('Target.getTargets')
++                        self.assertEqual(response.get('targetInfos'), [])
++                        diagnostic = json.loads((state / 'browser-diagnostic.json').read_text())
++                        self.assertTrue(diagnostic['connected'])
++                        self.assertEqual(diagnostic['extension']['id'], extension_id())
++                        self.assertTrue(diagnostic['native_messaging']['origin_validated'])
++                        self.assertTrue(diagnostic['native_messaging']['bidirectional_channel'])
++                        self.assertFalse(diagnostic['sandbox_disabled'])
++
++                        if cycle == 0:
++                            previous = browser.native_stream
++                            previous.close()
++                            await previous.wait_closed()
++                            deadline = time.monotonic() + 10
++                            while (browser.native_stream is None or browser.native_stream is previous) and time.monotonic() < deadline:
++                                await asyncio.sleep(.1)
++                            self.assertIsNotNone(browser.native_stream, 'Native Messaging did not reconnect')
++                            self.assertIsNot(browser.native_stream, previous)
++                            response = await browser.command('Target.getTargets')
++                            self.assertEqual(response.get('targetInfos'), [])
++
++                        await browser.close()
++                        self.assertIsNone(browser.proc)
++                        if cycle == 0:
++                            await browser.launch(require_chatgpt=False)
++                finally:
++                    await browser.close()
++                    (registry / 'local.alisa_voice.json').unlink(missing_ok=True)
++                    try:
++                        registry.rmdir()
++                        registry.parent.rmdir()
++                    except OSError:
++                        pass
++
++
++if __name__ == '__main__':
++    unittest.main()
+-- 
+2.43.0
+
