@@ -11,7 +11,7 @@
 +                previous = await browser.end_voice()
 +                status['last_open_preflight'] = {key: previous.get(key) for key in
 +                    ('confirmed', 'voice_ui_ended', 'webrtc_ended', 'capture_released',
-+                     'retry_count', 'tab_reloaded', 'peer_count')}
++                     'retry_count', 'tab_reloaded', 'peer_count', 'rtc_audio')}
 +                if not previous.get('confirmed'):
 +                    raise RuntimeError('previous_voice_session_not_ended')
 +                # A tab-only recovery reload clears the page hook; reinstall it
@@ -48,7 +48,7 @@
                  status['last_close_capture_released'] = bool(release.get('capture_released'))
 +                status['last_close_lifecycle'] = {key: release.get(key) for key in
 +                    ('confirmed', 'voice_ui_ended', 'webrtc_ended', 'capture_released',
-+                     'retry_count', 'tab_reloaded', 'peer_count')}
++                     'retry_count', 'tab_reloaded', 'peer_count', 'rtc_audio')}
                  if was_active and not spoken:
                      await cancel_native()
 -                await set_mode(False)
@@ -82,10 +82,19 @@
                      await browser.launch()
 --- a/browser_native_control.py
 +++ b/browser_native_control.py
-@@ -419,26 +419,89 @@
+@@ -419,26 +419,106 @@
              self.return_workspace = None
              BROWSER_STATE.unlink(missing_ok=True)
  
+-    async def end_voice(self):
+-        """Hang up Voice and release capture while keeping Chromium and Native Messaging alive."""
+-        if not self.is_running() or not self.session:
+-            released = not await asyncio.to_thread(dedicated_browser_uses_microphone)
+-            return {'hangup_clicked': False, 'capture_released': released}
+-        point = await self.evaluate("""(()=>{const b=Array.from(document.querySelectorAll('button,[role=button]')).find(b=>{
+-            const s=[b.getAttribute('aria-label'),b.getAttribute('title'),b.innerText,b.textContent].filter(Boolean).join(' ');
+-            return !b.disabled&&b.getBoundingClientRect().width>0&&
+-                /end.*(call|voice)|exit.*voice|leave.*(call|voice)|заверш.*(голос|разговор)|законч.*(голос|разговор)/i.test(s)});
 +    async def ensure_webrtc_tracker(self):
 +        """Track peer connections created by Voice without collecting media or page text."""
 +        tracked = await self.evaluate("""(()=>{if(window.__aliceBridgeRtcTracker)return true;
@@ -94,6 +103,15 @@
 +            const Wrapped=new Proxy(Original,{construct(target,args,newTarget){const pc=Reflect.construct(target,args,newTarget);
 +                window.__aliceBridgePeerConnections.push(pc);return pc;}});
 +            window.RTCPeerConnection=Wrapped;
++            window.__aliceBridgeRtcAudioStats=[];
++            window.__aliceBridgeRtcTimer=setInterval(()=>{
++              window.__aliceBridgePeerConnections.forEach((pc,index)=>{if(pc.connectionState==='closed')return;
++                pc.getStats().then(report=>{const out=[];report.forEach(s=>{if(s.type==='inbound-rtp'&&(s.kind==='audio'||s.mediaType==='audio'))
++                  out.push({peer:index,packetsReceived:s.packetsReceived??null,bytesReceived:s.bytesReceived??null,
++                    packetsLost:s.packetsLost??null,totalAudioEnergy:s.totalAudioEnergy??null,
++                    totalSamplesReceived:s.totalSamplesReceived??null,jitterBufferDelay:s.jitterBufferDelay??null,
++                    concealedSamples:s.concealedSamples??null,audioLevel:s.audioLevel??null,at:Date.now()});});
++                  if(out.length)window.__aliceBridgeRtcAudioStats=out;}).catch(()=>{});});},1000);
 +            window.__aliceBridgeRtcTracker=true;return true})()""")
 +        if tracked is not True:
 +            raise RuntimeError('webrtc_lifecycle_tracker_unavailable')
@@ -113,7 +131,8 @@
 +                readyState:r.track?.readyState||null,muted:r.track?.muted??null,enabled:r.track?.enabled??null}))}));
 +            const live=pc.some(p=>p.connectionState!=='closed');
 +            return {voice_ui_active:active,peer_connections:pc,tracked_peer_count:peers.length,
-+                webrtc_active:live,origin:location.origin,ready:document.readyState};
++                webrtc_active:live,rtc_audio:(window.__aliceBridgeRtcAudioStats||[]).map(s=>({...s,age_ms:Date.now()-s.at})),
++                origin:location.origin,ready:document.readyState};
 +        })()""")
 +        mic=await asyncio.to_thread(dedicated_browser_uses_microphone)
 +        return {**(page or {}),'microphone_capture_active':bool(mic)}
@@ -124,7 +143,20 @@
 +            const b=Array.from(document.querySelectorAll('button,[role=button]')).find(b=>!b.disabled&&visible(b)&&
 +            /end.*(call|voice)|exit.*voice|leave.*(call|voice)|заверш.*(голос|разговор)|законч.*(голос|разговор)/i
 +            .test([b.getAttribute('aria-label'),b.getAttribute('title'),b.innerText,b.textContent].filter(Boolean).join(' ')));
-+            if(!b)return null;const r=b.getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2}})()""")
+             if(!b)return null;const r=b.getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2}})()""")
+-        if point:
+-            await self.command('Input.dispatchMouseEvent', {'type': 'mousePressed', **point,
+-                               'button': 'left', 'clickCount': 1}, page=True)
+-            await self.command('Input.dispatchMouseEvent', {'type': 'mouseReleased', **point,
+-                               'button': 'left', 'clickCount': 1}, page=True)
+-        deadline = time.monotonic() + 7
+-        released = False
+-        while time.monotonic() < deadline:
+-            if not await asyncio.to_thread(dedicated_browser_uses_microphone):
+-                released = True
+-                break
+-            await asyncio.sleep(.15)
+-        return {'hangup_clicked': bool(point), 'capture_released': released}
 +        if not point:return False
 +        await self.command('Input.dispatchMouseEvent',{'type':'mousePressed',**point,'button':'left','clickCount':1},page=True)
 +        await self.command('Input.dispatchMouseEvent',{'type':'mouseReleased',**point,'button':'left','clickCount':1},page=True)
@@ -140,33 +172,19 @@
 +            await asyncio.sleep(.2)
 +        return last
 +
-     async def end_voice(self):
--        """Hang up Voice and release capture while keeping Chromium and Native Messaging alive."""
++    async def end_voice(self):
 +        """End Voice in ChatGPT; confirm UI, peer connections and mic before reporting idle."""
-         if not self.is_running() or not self.session:
--            released = not await asyncio.to_thread(dedicated_browser_uses_microphone)
--            return {'hangup_clicked': False, 'capture_released': released}
--        point = await self.evaluate("""(()=>{const b=Array.from(document.querySelectorAll('button,[role=button]')).find(b=>{
--            const s=[b.getAttribute('aria-label'),b.getAttribute('title'),b.innerText,b.textContent].filter(Boolean).join(' ');
--            return !b.disabled&&b.getBoundingClientRect().width>0&&
--                /end.*(call|voice)|exit.*voice|leave.*(call|voice)|заверш.*(голос|разговор)|законч.*(голос|разговор)/i.test(s)});
--            if(!b)return null;const r=b.getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2}})()""")
--        if point:
--            await self.command('Input.dispatchMouseEvent', {'type': 'mousePressed', **point,
--                               'button': 'left', 'clickCount': 1}, page=True)
--            await self.command('Input.dispatchMouseEvent', {'type': 'mouseReleased', **point,
--                               'button': 'left', 'clickCount': 1}, page=True)
--        deadline = time.monotonic() + 7
--        released = False
--        while time.monotonic() < deadline:
--            if not await asyncio.to_thread(dedicated_browser_uses_microphone):
--                released = True
--                break
--            await asyncio.sleep(.15)
--        return {'hangup_clicked': bool(point), 'capture_released': released}
++        if not self.is_running():
 +            released=not await asyncio.to_thread(dedicated_browser_uses_microphone)
 +            return {'hangup_clicked':False,'capture_released':released,'voice_ui_ended':None,
 +                    'webrtc_ended':None,'confirmed':released,'retry_count':0,'tab_reloaded':False}
++        if not self.session:
++            try:
++                await self.attach_chatgpt()
++            except Exception:
++                return {'hangup_clicked':False,'capture_released':False,
++                        'voice_ui_ended':False,'webrtc_ended':False,'confirmed':False,
++                        'retry_count':0,'tab_reloaded':False}
 +        initial=await self.inspect_voice_session(); clicks=0
 +        if initial.get('voice_ui_active') or initial.get('webrtc_active') or initial.get('microphone_capture_active'):
 +            if await self._click_voice_end():clicks+=1
@@ -192,4 +210,4 @@
 +        return {'hangup_clicked':bool(clicks),'capture_released':state.get('microphone_capture_active') is False,
 +                'voice_ui_ended':state.get('voice_ui_active') is False,'webrtc_ended':state.get('webrtc_active') is False,
 +                'confirmed':confirmed,'retry_count':retries,'tab_reloaded':tab_reloaded,
-+                'peer_count':state.get('tracked_peer_count')}
++                'peer_count':state.get('tracked_peer_count'),'rtc_audio':state.get('rtc_audio',[])}
