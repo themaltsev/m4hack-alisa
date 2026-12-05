@@ -178,3 +178,27 @@ WebRTC snapshots были собраны через CDP `Runtime.evaluate` с в
 Текущие накопительные receiver/host counters на этом baseline: UDP `received=115,608`, `played=115,960`, `late=88,724`, `concealed=89,076`, `resync=0`, `underruns=0`; host playback overruns/sequence gaps `325/345`, monitor gaps `101`, event-loop-lag events `43`. Сравнивать их далее можно только дельтами после этого snapshot. Эти counters не относятся к конкретному open/close циклу.
 
 Существующие настройки и единственный постоянный Chromium master не менялись при снятии baseline. При rollout потребуется однократная загрузка новой версии Voice controller; fallback внутри close/open реализуется через reload только текущей ChatGPT вкладки и не вызывает закрытие Chromium-процесса. UDP, PipeWire graph, network, профиль/auth и voice activation thresholds остаются вне diff.
+
+## WebRTC close/open lifecycle correction (5 December 2026)
+
+### Причина и изменение
+
+Подтверждённый дефект — не переход самого PeerConnection в failed, а неверное утверждение Bridge о завершении: `end_voice()` нажимал кнопку завершения один раз, ждал только исчезновения PipeWire microphone capture до 7 секунд, а caller в любом случае отправлял Native Agent `IDLE`. Зафиксированы два случая: Bridge/Native Agent уже были `IDLE`, а Voice UI и capture оставались активными. Следующий `open` создавал/активировал новый вызов поверх незавершённого старого lifecycle. Это конкретная причина гонки close/open; она могла оставлять WebRTC/Voice в противоречивом состоянии, но **сама по себе ещё не доказывает**, что именно она породила remote inbound RTP с нулевой энергией.
+
+В локальном Bridge controller внесено:
+
+- Перед `OPEN`: установка лёгкого page-local списка новых `RTCPeerConnection`, проверка предыдущего Voice UI/PC/microphone capture и запрет новой активации, если предыдущая сессия не подтверждённо очищена.
+- `CLOSE`: штатный клик завершения Voice в ChatGPT → ожидание отсутствия Voice UI, незакрытых tracked PeerConnection и dedicated Chromium mic capture → ровно одна повторная попытка тем же UI действием.
+- Если повтор не помог: `Page.navigate` только текущей ChatGPT вкладки на сохранённый URL внутри `https://chatgpt.com/`; Chromium master/profile и Native Messaging host не закрываются. После reload проверяются готовность документа и освобождение capture.
+- Bridge отправляет `IDLE` и играет close cue **только** при совокупном подтверждении. При неуспехе сохраняет текущий DIALOG/focus, сообщает `voice_session_teardown_unconfirmed_focus_retained`, а `OPEN` блокируется до успешного cleanup.
+- В `voice.json` сохраняются ограниченные lifecycle поля последнего close/open preflight: подтверждения UI/PC/capture, число retry и факт tab reload; без текста разговора, PCM или credentials.
+
+Патч для переноса: `patches/alisa-voice/bridge-webrtc-session-lifecycle.patch`. Изменялись только `voice.py` и `browser_native_control.py`. UDP receiver/jitter buffer, PipeWire graph, сеть, профиль/авторизация, Chromium launch flags и постоянный Chromium lifecycle не менялись.
+
+### Результаты и пределы проверки
+
+До правки сохранён приватный baseline в `/home/user/.local/state/alisa-voice/bridge/runtime/pre-webrtc-lifecycle-2026-12-05` (0700; файлы 0600). Bridge PID `1218292`, Voice helper PID `1218378`, один Chromium master PID `1218387`, тот же выделенный профиль, workspace 2, Native Messaging connected; на момент снимка Voice был IDLE после успешного close (`capture_released=true`, 418.7 ms). До изменений cumulative host counters: UDP received/played `115608/115960`, late/concealed `88724/89076`, resync/underrun `0/0`, host queue overruns/sequence gaps `325/345`, monitor gaps `101`, event-loop-lag events `43`. Счётчики накопительные и не являются per-session WebRTC сравнением.
+
+Runtime исходники прошли `python3 -m py_compile`. Page tracker регистрирует лишь PeerConnection state и receiver track state; аудио и содержимое страниц не записывает. Инструментация устанавливается в текущий документ перед первой Voice-сессией, поэтому сама по себе не восстанавливает исторические stats.
+
+**Нулевую inbound WebRTC audio energy после lifecycle fix пока нельзя объявить исчезнувшей.** Предыдущий измеренный беззвучный сеанс имел `packetsReceived=426`, `bytesReceived=1278`, `packetsLost=0`, `totalAudioEnergy=0`, `audioLevel=0`, `concealedSamples=0`; это остаётся свидетельством тишины на WebRTC input при том сэмпле, но не отделяет молчание удалённого источника от локального decoder/render дефекта. Исторических `RTCStatsReport` по сеансам 1–3 нет. Для честной проверки нужны новые последовательные пользовательские Voice-сессии с ожидаемой голосовой репликой GPT; проверять отдельно надо RTP energy/sample deltas и lifecycle confirmation. Поэтому исправление устраняет доказанную ошибку teardown/IDLE, но аудиовосстановление помечается как **не подтверждено до контрольных spoken cycles**.
