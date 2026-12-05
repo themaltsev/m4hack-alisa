@@ -169,3 +169,12 @@ WebRTC snapshots были собраны через CDP `Runtime.evaluate` с в
 ## Естественный open/close после отключения sampler (17:31 MSK)
 
 После двух зафиксированных неудачных close контроллер зарегистрировал новый Native Agent `open` в 17:31:43 (`activation_ms=508.7`) и `close` в 17:31:56: `hangup_clicked=true`, `capture_released=true`, освобождение за `2397.8 ms`, без ошибки. Bridge PID остался `1218292`; после close Agent — IDLE, `focus_ready=0`. Значит teardown отказ был воспроизведён, но не постоянен; нового Bridge restart не было. Этот цикл прошёл после отключения WebRTC sampler, поэтому per-call RTCStats отсутствуют и он не может служить подтверждением восстановления звука.
+
+
+## Baseline перед исправлением lifecycle close/open (2026-12-05, перед изменениями)
+
+Снимок сохранён в private runtime directory `/home/user/.local/state/alisa-voice/bridge/runtime/pre-webrtc-lifecycle-2026-12-05` (mode `0700`): копии `voice.json`, `state.json`, `browser.json` и неизменённых `voice.py`/`browser_native_control.py` (`0600`). До изменений: Bridge PID `1218292`; Voice PID `1218378`; выделенный Chromium PID `1218387`, тот же профиль `/home/user/.local/state/alisa-voice-chromium/bridge/runtime/browser-profile`, workspace `2`, Native Messaging connected. Последний `close` завершился успешно: `hangup_clicked=true`, `capture_released=true` (418.7 ms); Agent — IDLE. Это baseline процесса до кода lifecycle fix.
+
+Текущие накопительные receiver/host counters на этом baseline: UDP `received=115,608`, `played=115,960`, `late=88,724`, `concealed=89,076`, `resync=0`, `underruns=0`; host playback overruns/sequence gaps `325/345`, monitor gaps `101`, event-loop-lag events `43`. Сравнивать их далее можно только дельтами после этого snapshot. Эти counters не относятся к конкретному open/close циклу.
+
+Существующие настройки и единственный постоянный Chromium master не менялись при снятии baseline. При rollout потребуется однократная загрузка новой версии Voice controller; fallback внутри close/open реализуется через reload только текущей ChatGPT вкладки и не вызывает закрытие Chromium-процесса. UDP, PipeWire graph, network, профиль/auth и voice activation thresholds остаются вне diff.
