@@ -1,0 +1,82 @@
+# Потеря ответа ChatGPT Voice после close/open (2026-12-05)
+
+## Границы
+
+До снятия этого снимка `alisa-bridge.service` не перезапускался. Проверки выполнены read-only на Ubuntu24 и станции. Не менялись Chromium/профиль, микрофон/VQE, авторизация, сеть/SSH, аудиоустройства, Native Focus и механизм голосовой активации. Runtime Bridge живёт отдельно от этого репозитория; здесь сохраняются диагностика и переносимое исправление.
+
+## Последний известный штатный первый запуск
+
+В раннем коротком срезе после старта persistent Chromium зафиксировано: UDP `received=6081`, `played=6079`, `late=3`, `concealed=3`; host playback queue overruns/sequence gaps `0`, максимальный event-loop lag `73.6 ms`. Этот sample был idle/коротким, не привязан к произнесённому GPT-ответу и не доказывает полноценный звуковой сигнал в колонке. Source: [persistent Chromium lifecycle](alisa-persistent-chromium-lifecycle-2026-12-05.md).
+
+До текущего отказа cumulative baseline перед persistent Chromium был значительно хуже по своевременности: UDP `late=27683`, `concealed=27688`; host queue overruns/sequence gaps `3`; event-loop lag максимум `182.2 ms`. Это отдельный старый процесс/snapshot и напрямую сравнивать absolute counters нельзя.
+
+## Снимок после повторных открытий, до любого Bridge restart
+
+Снимок снят 2026-12-05 около 14:38 MSK. Служба оставалась active с PID `963352`; `voice.py` PID `963530`; единственный выделенный Chromium master PID `965207`. Process age — примерно 8 ч, Browser Native Messaging host PID `965366`; отдельного параллельного Chromium master для Bridge-профиля не найдено.
+
+Voice controller на момент выборки: `phase=running`, `successful_actions=6`, `voice_commands=6`, `last_action=close` в 14:35:48, `native_events_connected=true`, последняя команда пришла от `native-station`. Сразу после close журнал зафиксировал `Native Alice replies: normal`; в активном Voice до close были `handled by station agent` события. Значит open/close и переключение штатного поведения станции продолжали работать. Точного исторического `focus_ready` для каждого из двух запусков журнал не сохраняет; текущий срез после close не является показанием focus во время отсутствующего GPT-ответа.
+
+PipeWire при закрытой сессии:
+
+- `alice_station_capture` присутствовал, 16 kHz mono; непрерывный `AliceVoiceBridge/StationMicrophone` stream был не-corked, направлен в этот виртуальный capture. Это совместимо с тем, что GPT продолжал слышать владельца.
+- `alice_station_speaker` присутствовал, 48 kHz stereo; его Bridge monitor recorder оставался подключён к `.monitor`.
+- На момент среза Chromium sink-input отсутствовал; это ожидаемо после `close` и не позволяет установить его маршрут/уровень во время неудачного GPT-ответа.
+- Ни один второй комплект виртуальных устройств/Bridge receiver не обнаружен.
+
+Текущий корректный runtime-файл — `/home/user/.local/state/alisa-voice/bridge/runtime/state.json` (PID совпал с systemd MainPID; `updated_at` обновлялся). Cumulative значения с момента запуска около 8 ч: playback datagram bytes `531,673,096`; Bridge playback dropped `72,960` bytes = `19` queue overruns/sequence gaps, stale/socket-blocked drops `0`, max queue `120 ms`; `playback_monitor_gap_events=19`, max monitor gap `295.6 ms`; UDP receiver `received=1,493,290`, `played=1,493,448`, `late=41,922`, `concealed=42,098`, `underruns=0`, `invalid=0`, `duplicate=0`, `resync=4`. Эти значения показывают пропуски/своевременность, но являются cumulative за 8 ч и не доказывают, что именно они вызвали постоянную тишину после второго open. Нужна дельта вокруг одного ответа.
+
+На станции был ровно один `aplay --alice-packet-playback` worker, и ALSA `hw_params` показывали S16_LE stereo 48 kHz, period 960, buffer 7680. Однако procfs `status` под packet-playback LD_PRELOAD выдавал `appl_ptr=0`, отрицательный `delay` и физически невозможное `avail`; поэтому его `RUNNING`/указатели не считаются свидетельством реального декодированного сигнала. Наличие работающего process и рост UDP played counters доказывают прохождение кадров, не ненулевой PCM на выходе.
+
+PipeWire graph clock был `48000 Hz`, Chromium sink route должен быть 48 kHz stereo и Bridge monitor/Opus path — 48 kHz stereo. Отдельный mismatch частоты не выявлен на доступных endpoint-ах; фактическое Chromium stream во время сломанного ответа не был активен во время read-only среза.
+
+## Что локализовано и чего пока не хватает
+
+Сбой не находится в микрофонном направлении: capture graph жив, VQE/RX/voice open-close продолжают работать. У Bridge есть транспортные потери (19 локальных queue overrun и около 42k late/concealed за 8 ч), но нет новых признаков полного отказа receiver (`underruns=0`, нет invalid/duplicate; queue сейчас 0). Счётчики receiver показывают кадры, а не аудиосодержание. DIALOG focus возвращается в IDLE после close (`Native Alice replies: normal`), но для второго open отдельного исторического `focus_ready`/ошибки в текущем логе нет.
+
+Во время самого GPT-ответа ещё не измерены три различающих факта: (1) появился ли Chromium sink-input и на `alice_station_speaker` ли он был назначен; (2) ненулевой ли PCM на `.monitor`; (3) соответствуют ли рост `played`/`late` дельте именно этого ответа. Без этого объявлять конкретную причину исчезновения сигнала преждевременно. Следующий краткий контрольный ответ следует снять дельтами без перезапуска: PipeWire свойства Chromium sink-input + RMS/peak только как агрегаты, runtime JSON до/после, DIALOG event/error, UDP delta. На станции ALSA procfs под shim не использовать как proof-of-signal.
+
+## Контроль повторного lifecycle и idle-signal (около 14:47 MSK)
+
+Native Agent history подтверждает 7 полных `open/close` пар после запуска persistent Chromium: все 7 `open` завершились `ok=true`, `close` завершились `ok=true`, все 7 close имеют `capture_released=true`. Активация до routed active capture: `2379.9, 2245.9, 2183.6, 2100.9, 2161.5, 2129.7, 2258.8 ms` (медиана `2183.6 ms`). Это подтверждает повторный lifecycle микрофона и focus command path, но не прохождение ответа GPT.
+
+Во время 12-секундного sampler после последнего `close`: Chromium sink-input `0`; Bridge monitor recorder оставался источником измерения, но на `alice_station_speaker.monitor` получено `512` блоков PCM по 20 ms, RMS mean/max `0`, peak `0`, блоков с RMS >4 — `0`. Это настоящий цифровой ноль в PipeWire monitor за idle-интервал, ожидаемый при закрытой голосовой сессии, а не замер текущего GPT-ответа.
+
+За эти же 12 секунд playback UDP `received` и `played` увеличились примерно на `600` кадров, но `late` и `concealed` также выросли примерно на `600` каждое; Bridge queue осталась `0 ms`, новых host overrun не было, `underruns=0`, UDP `resync` не изменился. Получается, при idle Bridge продолжает передавать регулярные тихие кадры; receiver counters могут классифицировать тихий/late playout и не доказывают потерю конкретного ненулевого речевого PCM. Нужна активная речевая дельта, иначе это не доказательство первопричины.
+
+## Третий неуспешный сеанс и переключение устройства (около 14:56–15:00 MSK)
+
+Запущен 60-секундный read-only sampler; PCM не сохранялся, считались только 20-мс RMS/peak. На исходной idle точке было `RMS=0`, Bridge `queue=0 ms`, `overruns=19`, `underruns=0`, `late=88979`, `concealed=89163`, `resync=5`.
+
+На 51.4 секунде появился Chromium `Playback` sink-input (PID `1147153`, browser audio service выделенного профиля): `sink_id=8903` → `alice_station_speaker`, `float32le`, stereo 48 kHz, muted=no. Поток сначала был corked, затем через ~0.5 s стал uncorked; Native Agent сообщил `mode=chat`, `focus_ready=1`, Bridge `native_alice_paused=true`, а voice controller записал успешный `open` (17-й action). В последующие примерно 9 секунд монитор `.monitor` показывал RMS `0` и peak `0`; Bridge queue оставалась `0 ms`, overrun/stale/socket drops и underrun не росли, `resync` оставался `5`. UDP `received/played` продолжали идти примерно в realtime, при этом late/concealed также возрастали.
+
+Это локализует наблюдённую тишину после Chromium sink-input: правильный sink, sample rate и Native DIALOG focus были подняты, но в этом измерительном окне нулевой PCM наблюдался на speaker monitor. Сам sampler не зафиксировал факт, что GPT именно в эти 9 секунд закончил генерировать устную реплику; поэтому zero-RMS является strong evidence на участке Chromium→PipeWire, но причинную связь с аудиоответом необходимо подтвердить тестом с известной ожидаемой фразой. Receiver `resync` не сбрасывался на open, и не видно роста локальной очереди.
+
+После пользовательского переключения выходных устройств и возврата (read-only срез около 15:00): Voice уже `close`/IDLE, `focus_ready=0`, `native_alice_paused=false`, `capture_released=true`; активных Chromium sink/source streams нет. `default_sink` — физический аналоговый output Ubuntu, `default_source=alice_station_mic`; `alice_station_speaker` доступен как отдельный виртуальный sink (48 kHz stereo), сейчас suspended в idle. Bridge `microphone_rms=0.000006`, mic queue 0 ms; cumulative mic overrun `49,117` и dropped `15,728,640` bytes. При этом закрытая сессия ожидаемо не имела активного Chromium capture; этот idle срез не доказывает текущую аппаратную неисправность микрофона.
+
+По состоянию станции проверено ровно по одному `socat` microphone worker и `aplay --version --process-id-file` packet-playback worker; дублей receiver не найдено. За период открытий receiver `resync=5` не менялся, значит отдельного явного reinitialization/reset playout clock между Voice-сессиями нет (одна инстанция продолжает жить с Bridge). Однако late/concealed cumulative достигли примерно `97,728/97,914`; эти числа не разбиты на сеансы и сами по себе не доказывают причину тишины.
+
+## Сравнение по имеющимся фактам
+
+| Сеанс | Доступное evidence | Вывод |
+|---|---|---|
+| Первый после restart | Ранний короткий snapshot: RX 6,081, played 6,079, late/concealed 3/3, host queue overrun 0; не снят во время речи | Сервис стартовал без видимой проблемы, но доказательство аудиовыхода неполное |
+| Второй | Владелец сообщает искажение; session-specific counters/sink state не были записаны | Точную границу в прошлом восстановить нельзя; абсолютные cumulative values не позволяют ретроспективный вывод |
+| Третий | Chromium Playback на правильном sink и 48 kHz, uncorked, focus ready; monitor в измеренном активном интервале был zero-RMS; UDP queue/underrun не показывали нового сбоя | В захваченном окне проблема выше Bridge/UDP (Chromium/WebRTC output → PipeWire PCM); нужен контрольный ожидаемый TTS ответ, чтобы подтвердить signal absence при действительно говорящем GPT |
+
+## Контролируемый restart и новый baseline (15:02 MSK)
+
+После сохранения предыдущих неисправных снимков выполнен ровно один контролируемый `systemctl --user restart alisa-bridge.service`. Service active, `NRestarts=0`, новый MainPID `1166134`; persistent Chromium PID `1166478`; Native Messaging connected. Voice controller перешёл в IDLE (`focus_ready=0`). PipeWire сохранил один и тот же комплект модулей `[536870913,536870914,536870915]`; один station packet-playback worker (`aplay` PID `28179`), два Native Agent helper процесса (agent + его штатный guardian), дублирующих playback workers нет.
+
+Первый post-restart срез: `received=249`, `played=247`, `late=0`, `concealed=0`, `resync=0`, host queue `0`, queue overruns/stale/socket drops `0`, playback underruns `0`; Bridge clock `48 kHz`, UDP/jitter `40 ms`, opus stereo. Примерно через две минуты sampler baseline: RX/played `4725/4723`, late/concealed `63/63`, resync `0`, playback queue `0`, underruns `0`, Bridge event-loop lag max `90.1 ms` (2 события), microphone queue overruns `219` / dropped bytes `70,080` cumulative с этого старта. Эти две точки дают новое начало для трёх запрошенных пользовательских сеансов; они не являются доказательством исправления.
+
+Выполнение сравнения первого, второго и третьего **после этого restart** зависит от трёх естественных Native Agent open/close тестов с фактическим коротким GPT spoken response. Sampler запущен на 240 s и автоматически пишет на сессию open/close: активный Chromium sink/format/cork/mute, focus, speaker monitor RMS aggregates, queue/underrun/late/concealed/resync deltas и mic counters. На момент этой записи новых open actions ещё не поступило; Bridge между тестами не перезапускать.
+
+240-секундный sampler завершился без новых Native Agent действий (`voice_commands=0`, открытий после restart `0`, Voice — IDLE). Значит post-restart comparison 1/2/3 не удалось выполнить без подмены естественных голосовых тестов ручным запуском. На финише: playback queue `0`, overrun/stale/socket drops `0`, underruns `0`, `resync=0`, UDP `received/played=16,741/16,739`, `late/concealed=109/109`; PipeWire monitor в IDLE не имел активного Chromium output stream. За ~4 минуты накоплено `microphone_queue_overruns=770`, dropped `246,400` bytes; current source RMS `0.000217`. Это отдельный заметный mic-transport backlog, но без активного браузерного capture нельзя доказать, что он вызвал замеченное владельцем отсутствие реакции.
+
+## Дальнейший шаг
+
+После контрольного ответа исправить только доказанную причину в Bridge playback lifecycle. Не менять Chromium/profile, VQE/mic, authorization, network/SSH, focus/activation. Перезапускать Bridge можно только после сохранения этого снимка и подготовленного исправления; сам restart не является исправлением или проверкой.
+
+## Состояние после контролируемого restart: восстановление не подтверждено
+
+Сначала владелец написал «Работает», затем уточнил: «Так я поторопился, не работает сейчас». Последнее сообщение отменяет предыдущее предположение о восстановлении: Voice по-прежнему неисправен. Инструментального post-restart сравнения сеансов нет — 240-секундный sampler не зарегистрировал ни одного Voice open (`voice_commands=0`). Значит нет подтверждения исправления ни для микрофона, ни для ответа GPT; причина отказа остаётся неизвестной. Контролируемый restart предшествовал этим сообщениям, но это не локализует и не исправляет первопричину, и не должен применяться при каждом open.
