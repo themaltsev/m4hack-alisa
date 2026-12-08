@@ -1,0 +1,9 @@
+# M4 Native X v0.1.5 — source diagnostics candidate
+
+Based on v0.1.4 / ab367dc75361ee5f40bd74e71feb4533fd1d8c71. Source overlay only, not a built release.
+No changes to gain, PCM packet format, queue, Opus, WebRTC, GPIO or stock VQE buffers.
+Explicit opt-in: ALICE_VQE_METRICS_SOCKET must designate a separate private local UNIX datagram socket. Run the receiver only during a user-authorized experiment (maximum 180 seconds); do not record PCM or speech. Receiver must be in a root-owned 0700 directory and the socket must not alias the audio socket. Do not expose it over a network. Keep physical mute behavior intact. No automatic startup or installation.
+
+The hook reports aggregate float and int16 power/peak, block sizes, callback gaps, engine transitions, send results and errno classes. Windows are callback-driven, roughly 100 ms; no callback means no record. Diagnostics begin after first successful hook initialization. Concurrent diagnostic merges use a try-lock, so contention may omit observations. Sequence gaps can indicate missing diagnostic datagrams. The producer uses CLOCK_MONOTONIC; compare with receiver PCM monotonic timestamps, not assumed wall clock. This is post-stock-VQE, not raw hardware PCM. Metrics do not prove intelligibility. The receiver is a separate executable, not integrated into v014 ring/uploader.
+
+Acceptance before installation: host synthetic gain/ABI tests and new diagnostics fixture; ARMhf compile with existing build_hooks flags and no unresolved compiler runtime; receiver cross-build with existing sysroot, verify ABI/layout and libc symbols; verify diagnostics disabled by default, same PCM bytes and errno, missing/full metrics socket nonblocking, physical mute still works; verify explicit opt-in launch profile and rollback. No build or station test claimed here.
