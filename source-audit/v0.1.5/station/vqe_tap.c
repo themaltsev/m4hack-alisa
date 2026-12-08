@@ -24,6 +24,7 @@ static unsigned int address_length;
 static int tap_socket = -1, initialized;
 static struct unix_address diag_address;
 static unsigned int diag_length;
+static struct m4_timespec diag_started;
 static unsigned char diag_lock;
 static struct m4_vqe_metrics window;
 static struct m4_timespec previous;
@@ -43,13 +44,25 @@ static void diag_init(void) {
     unsigned int i = 0;
     while (path[i] && path[i] == address.path[i]) ++i;
     if (!path[i] && !address.path[i]) return;
+    if (clock_gettime(1, &diag_started) != 0) return;
     diag_address.family = 1;
     diag_length = (unsigned int)sizeof(diag_address.family)+n+1;
 }
 
+/* One bounded diagnostic window per initialization; no automatic rearm. */
+static int diag_active(struct m4_timespec *now) {
+    if (!diag_length || clock_gettime(1, now) != 0) return 0;
+    if (now->tv_sec < diag_started.tv_sec) return 0;
+    unsigned long elapsed = (unsigned long)now->tv_sec -
+                            (unsigned long)diag_started.tv_sec;
+    return elapsed < 180UL ||
+           (elapsed == 180UL && now->tv_nsec < diag_started.tv_nsec);
+}
+
 static void diag_merge(const struct m4_vqe_metrics *d, void *engine,
                        const struct m4_timespec *now) {
-    if (!diag_length || __atomic_test_and_set(&diag_lock, __ATOMIC_ACQUIRE)) return;
+    struct m4_timespec current;
+    if (!diag_active(&current) || __atomic_test_and_set(&diag_lock, __ATOMIC_ACQUIRE)) return;
     if (!window.calls) {
         window.revision = 1;
         window.pid = (m4_u32)getpid();
@@ -85,8 +98,9 @@ static void diag_merge(const struct m4_vqe_metrics *d, void *engine,
         window.end_sec = (m4_u32)now->tv_sec;
         window.end_nsec = (m4_u32)now->tv_nsec;
         /* Separate best-effort diagnostic datagram; never retry or block. */
-        (void)sendto(tap_socket, &window, sizeof(window), 0x40 | 0x4000,
-                     &diag_address, diag_length);
+        if (diag_active(&current))
+            (void)sendto(tap_socket, &window, sizeof(window), 0x40 | 0x4000,
+                         &diag_address, diag_length);
         /* Avoid compiler-emitted memset dependency under -nostdlib. */
         volatile unsigned char *p = (volatile unsigned char *)&window;
         for (size_t j=0; j<sizeof(window); ++j) p[j]=0;
@@ -154,7 +168,7 @@ void *YandexVqeC_GetOutputChannelData(void *engine, unsigned int kind,
         *frames > 0 && *frames <= 4096) {
         if (!initialized) initialize();
         if (tap_socket >= 0) {
-            measure = diag_length && clock_gettime(1, &now) == 0;
+            measure = diag_active(&now);
             if (measure) {
                 volatile unsigned char *p = (volatile unsigned char *)&d;
                 for (size_t j=0; j<sizeof(d); ++j) p[j]=0;
@@ -204,7 +218,7 @@ void *YandexVqeC_GetOutputChannelData(void *engine, unsigned int kind,
     }
     if (!measure && diag_length && kind==6 && index==0 &&
         (error || !data || !frames || !*data || !*frames || *frames>4096) &&
-        clock_gettime(1,&now)==0) {
+        diag_active(&now)) {
         volatile unsigned char *p=(volatile unsigned char *)&d;
         for(size_t j=0;j<sizeof(d);++j)p[j]=0;
         d.calls=1; d.errors=error!=0; d.invalid_blocks=error==0;
