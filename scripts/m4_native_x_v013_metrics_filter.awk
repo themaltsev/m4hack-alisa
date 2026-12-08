@@ -1,0 +1,161 @@
+# Fast allowlist filter for grep -oE tokens from Native status. Raw status JSON
+# is never persisted. PCM fields are paired by their pre_opus/vqe_output object
+# markers and emitted once per interval index.
+
+function allowed_event(v) {
+    return index("|session_bootstrap|startup_telemetry|state_update|thinking_update|relay_message_processed|spawn_update|goodbye|error|session.error|input_audio_buffer.speech_started|input_audio_buffer.speech_stopped|input_audio_buffer.committed|conversation.item.input_audio_transcription.delta|conversation.item.input_audio_transcription.completed|conversation.item.input_audio_transcription.failed|response.created|response.output_item.added|response.audio.delta|response.audio.done|response.done|", "|" v "|") > 0
+}
+
+function safe_enum(key, v) {
+    if (key == "phase") return index("|idle|connecting|active|stopping|", "|" v "|") ? v : "unknown"
+    if (key == "last_server_state") return index("|listening|thinking|speaking|idle|", "|" v "|") ? v : "unknown"
+    if (key == "peer_state") return index("|new|connecting|connected|failed|disconnected|closed|", "|" v "|") ? v : "unknown"
+    if (key == "ice_state") return index("|new|checking|connected|completed|failed|disconnected|closed|", "|" v "|") ? v : "unknown"
+    return "unknown"
+}
+
+function save_pcm(idx, mono, pre_rms, pre_peak, pre_samples, vqe_rms, vqe_peak, vqe_samples) {
+    pcm_count++
+    pcm_index[pcm_count] = idx
+    pcm_mono[pcm_count] = mono
+    pcm_pre_rms[pcm_count] = pre_rms
+    pcm_pre_peak[pcm_count] = pre_peak
+    pcm_pre_samples[pcm_count] = pre_samples
+    pcm_vqe_rms[pcm_count] = vqe_rms
+    pcm_vqe_peak[pcm_count] = vqe_peak
+    pcm_vqe_samples[pcm_count] = vqe_samples
+}
+
+{
+    line = $0
+    if (line ~ /^"(pre_opus|vqe_output)"[[:space:]]*:[[:space:]]*\{/) {
+        section = (line ~ /^"pre_opus"/ ? "pre" : "vqe")
+        section_rms = section_peak = section_samples = ""
+        next
+    }
+    if (line ~ /^"(event_type|type)"/) {
+        event_line = line
+        sub(/^"(event_type|type)"[[:space:]]*:[[:space:]]*"/, "", event_line)
+        split(event_line, event_pair, /"[[:space:]]*,[[:space:]]*"monotonic_ns"[[:space:]]*:[[:space:]]*/)
+        ty = event_pair[1]
+        mono = event_pair[2]
+        sub(/"$/, "", ty)
+        sub(/[^0-9].*/, "", mono)
+        if (allowed_event(ty) && mono ~ /^[0-9]+$/) {
+            source = (ty ~ /^input_audio_buffer\./ ? "vad" : "audio")
+            if (source == "vad" && mono + 0 > vad_ns + 0) {
+                vad_ns = mono + 0
+                event_count++
+                event_types[event_count] = ty
+                event_times[event_count] = mono
+                event_sources[event_count] = source
+            } else if (source == "audio" && mono + 0 > audio_ns + 0) {
+                audio_ns = mono + 0
+                event_count++
+                event_types[event_count] = ty
+                event_times[event_count] = mono
+                event_sources[event_count] = source
+            }
+        }
+        next
+    }
+    colon = index(line, ":")
+    if (colon < 3) next
+    quote_end = index(substr(line, 2), "\"") + 1
+    if (quote_end < 3) next
+    key = substr(line, 2, quote_end - 2)
+    value = substr(line, colon + 1)
+    sub(/^[[:space:]]+/, "", value)
+    sub(/[[:space:]]+$/, "", value)
+    sub(/^"/, "", value)
+    sub(/"$/, "", value)
+
+    if (key == "calls") {
+        value_map[key] = value; call = value
+        if (last_call0 != "" && call != last_call0) previous_index = -1
+        next
+    }
+    if (key == "interval_index") { current_index = value + 0; next }
+    if (key == "interval_start_monotonic_ns") { current_mono = value; next }
+    if (key == "rms_dbfs" || key == "peak_dbfs" || key == "samples") {
+        if (section == "pre") {
+            if (key == "rms_dbfs") section_rms = value
+            if (key == "peak_dbfs") section_peak = value
+            if (key == "samples") {
+                section_samples = value
+                pre_rms = section_rms; pre_peak = section_peak; pre_samples = section_samples
+                pre_index = current_index; pre_mono = current_mono; pre_ready = 1
+            }
+        } else if (section == "vqe") {
+            if (key == "rms_dbfs") section_rms = value
+            if (key == "peak_dbfs") section_peak = value
+            if (key == "samples") {
+                section_samples = value
+                if (pre_ready && pre_index == current_index)
+                    save_pcm(current_index, pre_mono, pre_rms, pre_peak, pre_samples, section_rms, section_peak, section_samples)
+                pre_ready = 0
+            }
+        }
+        next
+    }
+    if (key == "packets_lost_cumulative" || key == "fraction_lost" || key == "jitter_rtp_ticks") {
+        value_map[key] = value; next
+    }
+    if (key == "phase" || key == "last_server_state" || key == "peer_state" || key == "ice_state") {
+        value_map[key] = safe_enum(key, value); next
+    }
+    if (key == "agent_connected" || key == "sent" || key == "nonzero" ||
+        key == "microphone_frames" || key == "microphone_nonzero" || key == "muted_frames" ||
+        key == "microphone_read_errors" || key == "uplink_rejected" || key == "received" ||
+        key == "loop_overruns" || key == "max_encode_us" || key == "alsa_underruns" ||
+        key == "session_ready" || key == "server_session_initialized" ||
+        key == "microphone_interval_total" || key == "encode_calls" ||
+        key == "positive_results" || key == "zero_results" || key == "negative_results" ||
+        key == "encoded_payload_bytes_total" || key == "packet_count" || key == "payload_bytes" ||
+        key == "wire_bytes" || key == "sequence_gaps" ||
+        key == "timestamp_step_anomalies_expected_960" || key == "receiver_report_count" ||
+        key == "matching_report_blocks" || key == "malformed_rtcp_packets" ||
+        key == "bytes_sent" || key == "bytes_received" || key == "rtt_ms" ||
+        key == "data_channel_open") value_map[key] = value
+}
+
+function val(key) { return value_map[key] == "" ? "null" : value_map[key] }
+
+BEGIN {
+    vad_ns = vad_ns0 + 0; audio_ns = audio_ns0 + 0
+    previous_index = last_index0 + 0
+    if (last_call0 != "" && val("calls") != last_call0) previous_index = -1
+    out_seq = seq0 + 0
+}
+
+END {
+    call = val("calls"); if (call == "null") call = "0"
+    if (last_call0 != "" && call != last_call0) previous_index = -1
+    if (val("phase") == "active") {
+        for (i = 1; i <= pcm_count; i++) {
+            idx = pcm_index[i] + 0
+            if (idx <= previous_index) continue
+            if (previous_index >= 0 && idx > previous_index + 1) {
+                out_seq++
+                printf("{\"kind\":\"pcm_interval_gap\",\"seq\":%d,\"run_id\":\"%s\",\"call\":%s,\"missing_from_index\":%d,\"missing_to_index\":%d,\"missing_count\":%d,\"observed_utc\":\"%s\"}\n", out_seq, run_id, call, previous_index + 1, idx - 1, idx - previous_index - 1, utc)
+            }
+            out_seq++
+            interval_uptime = uptime_s - ((current_mono - pcm_mono[i]) / 1000000000)
+            printf("{\"kind\":\"pcm_interval\",\"seq\":%d,\"run_id\":\"%s\",\"call\":%s,\"index\":%d,\"interval_monotonic_ns\":%s,\"uptime_s\":%.3f,\"observed_utc\":\"%s\",\"pre_opus\":{\"rms_dbfs\":%s,\"peak_dbfs\":%s,\"samples\":%s},\"vqe\":{\"rms_dbfs\":%s,\"peak_dbfs\":%s,\"samples\":%s}}\n", out_seq, run_id, call, idx, pcm_mono[i], interval_uptime, utc, pcm_pre_rms[i], pcm_pre_peak[i], pcm_pre_samples[i], pcm_vqe_rms[i], pcm_vqe_peak[i], pcm_vqe_samples[i])
+            previous_index = idx
+        }
+    }
+    latest_index = previous_index
+    total = val("microphone_interval_total"); if (total == "null") total = 0
+    frames = val("microphone_frames"); if (frames == "null") frames = 0
+
+    out_seq++
+    printf("{\"kind\":\"call_snapshot\",\"seq\":%d,\"run_id\":\"%s\",\"utc\":\"%s\",\"uptime_s\":%s,\"gpio414\":%s,\"call\":%s,\"phase\":\"%s\",\"audio\":{\"sent\":%s,\"nonzero\":%s,\"microphone_frames\":%s,\"microphone_nonzero\":%s,\"muted_frames\":%s,\"microphone_read_errors\":%s,\"uplink_rejected\":%s,\"received\":%s,\"last_server_state\":\"%s\",\"session_ready\":%s,\"server_session_initialized\":%s,\"opus\":{\"encode_calls\":%s,\"positive_results\":%s,\"zero_results\":%s,\"negative_results\":%s,\"encoded_payload_bytes_total\":%s},\"rtp\":{\"packet_count\":%s,\"payload_bytes\":%s,\"wire_bytes\":%s,\"sequence_gaps\":%s,\"timestamp_step_anomalies\":%s},\"rtcp\":{\"receiver_report_count\":%s,\"matching_report_blocks\":%s,\"loss_cumulative\":%s,\"fraction_lost\":%s,\"jitter_rtp_ticks\":%s,\"malformed_packets\":%s},\"sctp\":{\"bytes_sent\":%s,\"bytes_received\":%s,\"rtt_ms\":%s},\"webrtc\":{\"peer_state\":\"%s\",\"ice_state\":\"%s\",\"data_channel_open\":%s}}}\n", \
+      out_seq, run_id, utc, uptime_s, gpio, call, val("phase"), val("sent"), val("nonzero"), val("microphone_frames"), val("microphone_nonzero"), val("muted_frames"), val("microphone_read_errors"), val("uplink_rejected"), val("received"), val("last_server_state"), val("session_ready"), val("server_session_initialized"), val("encode_calls"), val("positive_results"), val("zero_results"), val("negative_results"), val("encoded_payload_bytes_total"), val("packet_count"), val("payload_bytes"), val("wire_bytes"), val("sequence_gaps"), val("timestamp_step_anomalies_expected_960"), val("receiver_report_count"), val("matching_report_blocks"), val("packets_lost_cumulative"), val("fraction_lost"), val("jitter_rtp_ticks"), val("malformed_rtcp_packets"), val("bytes_sent"), val("bytes_received"), val("rtt_ms"), val("peer_state"), val("ice_state"), val("data_channel_open"))
+
+    for (i = 1; i <= event_count && val("phase") == "active"; i++) {
+        out_seq++
+        printf("{\"kind\":\"server_event\",\"seq\":%d,\"run_id\":\"%s\",\"call\":%s,\"source\":\"%s\",\"type\":\"%s\",\"monotonic_ns\":%s,\"observed_utc\":\"%s\"}\n", out_seq, run_id, call, event_sources[i], event_types[i], event_times[i], utc)
+    }
+    printf("{\"kind\":\"cursor\",\"seq\":%d,\"run_id\":\"%s\",\"call\":%s,\"index\":%d,\"total\":%s,\"microphone_frames\":%s,\"vad_ns\":%s,\"audio_ns\":%s}\n", out_seq, run_id, call, latest_index, total, frames, vad_ns, audio_ns)
+}

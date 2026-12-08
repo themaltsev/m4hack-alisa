@@ -1,0 +1,13 @@
+--- a/systemd/alisa-bridge.service
++++ b/systemd/alisa-bridge.service
+@@ -12,10 +12,6 @@
+ Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ Environment=XDG_RUNTIME_DIR=/run/user/1000
+ Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus
+-Environment=DISPLAY=:0
+-Environment=XAUTHORITY=/run/user/1000/gdm/Xauthority
+-Environment=ALISA_BROWSER_DISPLAY=:0
+-Environment=ALISA_BROWSER_XAUTHORITY=/run/user/1000/gdm/Xauthority
+ Environment=PULSE_SERVER=unix:/run/user/1000/pulse/native
+ Environment=ALISA_BRIDGE_STATE=/home/user/.local/state/alisa-voice/bridge/runtime
+ Environment=ALISA_BRIDGE_BROWSER_PROFILE=/home/user/.local/state/alisa-voice-chromium/bridge/runtime/browser-profile

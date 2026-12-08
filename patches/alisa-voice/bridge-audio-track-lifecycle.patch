@@ -1,0 +1,196 @@
+--- a/engines/bridge/bridge.py
++++ b/engines/bridge/bridge.py
+@@ -379,30 +379,37 @@
+ 
+ 
+ def prepare_browser_audio() -> bool:
+-    """Restore dedicated stream routing and mute on an explicit chat opening.
++    """Restore routes for dedicated-profile media streams during and after open.
+ 
+-    PulseAudio can remember a previous recording stream's mute across browser
+-    restarts. An open capture stream alone does not mean its samples are heard.
+-    Global microphone mute and other browser profiles are never changed.
++    PulseAudio can remember stale routes or mute state across browser restarts.
++    Capture and playback streams can also appear at different times. This only
++    moves streams owned by the dedicated Bridge profile; global defaults,
++    devices, and other browser profiles are never changed.
+     """
+     capture = dedicated_browser_streams('source-outputs')
+-    if not capture:
++    playback = dedicated_browser_streams('sink-inputs')
++    if not capture and not playback:
+         return False
+-    sources = json.loads(command('pactl', '-f', 'json', 'list', 'sources'))
+-    sinks = json.loads(command('pactl', '-f', 'json', 'list', 'sinks'))
+-    source = next((s for s in sources if s.get('name') == MIC_SOURCE), None)
+-    sink = next((s for s in sinks if s.get('name') == SPEAKER), None)
+-    if not source or not sink:
+-        raise RuntimeError('Station audio devices are unavailable')
+-    if source.get('mute'):
+-        raise RuntimeError('Station virtual microphone is muted')
++    source = sink = None
++    if capture:
++        sources = json.loads(command('pactl', '-f', 'json', 'list', 'sources'))
++        source = next((s for s in sources if s.get('name') == MIC_SOURCE), None)
++        if not source:
++            raise RuntimeError('Station virtual microphone is unavailable')
++        if source.get('mute'):
++            raise RuntimeError('Station virtual microphone is muted')
++    if playback:
++        sinks = json.loads(command('pactl', '-f', 'json', 'list', 'sinks'))
++        sink = next((s for s in sinks if s.get('name') == SPEAKER), None)
++        if not sink:
++            raise RuntimeError('Station virtual speaker is unavailable')
+     for entry in capture:
+         index = str(entry['index'])
+         if entry.get('source') != source['index']:
+             command('pactl', 'move-source-output', index, MIC_SOURCE)
+         if entry.get('mute'):
+             command('pactl', 'set-source-output-mute', index, '0')
+-    for entry in dedicated_browser_streams('sink-inputs'):
++    for entry in playback:
+         index = str(entry['index'])
+         if entry.get('sink') != sink['index']:
+             command('pactl', 'move-sink-input', index, SPEAKER)
+@@ -489,6 +496,10 @@
+                                       '--client-name=AliceVoiceBridge',
+                                       '--stream-name=StationSpeaker')
+         playback_queue: asyncio.Queue = asyncio.Queue(maxsize=6)
++        state.update(playback_queue_overruns=0, playback_stale_drops=0,
++                     playback_socket_blocked_drops=0, playback_sender_sequence_gaps=0,
++                     playback_queue_ms_max=0, event_loop_lag_events=0,
++                     playback_monitor_gap_events=0)
+         # The window covers ALSA occupancy plus data and ACKs in transit.
+         # Eight blocks give Wi-Fi jitter headroom without enlarging ALSA or
+         # allowing an unbounded SSH backlog. Stale PC blocks are still dropped.
+@@ -514,6 +525,7 @@
+             key = label + '_ms_max'
+             state[key] = max(state.get(key, 0), value)
+             if delay > threshold:
++                state[label + '_events'] = state.get(label + '_events', 0) + 1
+                 print(f'ALICE_HOST_TIMING {label}_ms={value}', flush=True)
+ 
+         async def event_loop_timing():
+@@ -533,9 +545,13 @@
+                 if playback_queue.full():
+                     playback_queue.get_nowait()
+                     state['playback_dropped_bytes'] += 3840
++                    state['playback_queue_overruns'] += 1
++                    state['playback_sender_sequence_gaps'] += 1
+                 playback_queue.put_nowait((time.monotonic(), block, sequence))
+                 sequence += 1
+                 state['playback_queue_ms'] = playback_queue.qsize() * 20
++                state['playback_queue_ms_max'] = max(
++                    state['playback_queue_ms_max'], state['playback_queue_ms'])
+ 
+         async def write_playback() -> None:
+             while True:
+@@ -547,6 +563,8 @@
+                 stale_after = .06 if PLAYBACK_TRANSPORT == 'udp' else .18
+                 if time.monotonic() - queued_at > stale_after:
+                     state['playback_dropped_bytes'] += len(block)
++                    state['playback_stale_drops'] += 1
++                    state['playback_sender_sequence_gaps'] += 1
+                     if PLAYBACK_TRANSPORT == 'ssh':
+                         playback_slots.release()
+                     continue
+@@ -562,6 +580,8 @@
+                         state['playback_datagram_bytes'] += len(packet)
+                     except BlockingIOError:
+                         state['playback_dropped_bytes'] += len(block)
++                        state['playback_socket_blocked_drops'] += 1
++                        state['playback_sender_sequence_gaps'] += 1
+                     state['playback_queue_ms'] = playback_queue.qsize() * 20
+                     continue
+                 pending_playback.append(time.monotonic())
+@@ -619,7 +639,15 @@
+             paused = False
+             state['native_alice_paused'] = False
+             while not stop.is_set():
+-                active = await asyncio.to_thread(dedicated_browser_uses_microphone)
++                try:
++                    active = await asyncio.to_thread(prepare_browser_audio)
++                    state.pop('browser_audio_route_error', None)
++                except Exception as exc:
++                    state['browser_audio_route_error'] = str(exc)
++                    try:
++                        active = await asyncio.to_thread(dedicated_browser_uses_microphone)
++                    except Exception:
++                        active = paused
+                 if active != paused:
+                     paused = active
+                     state['native_alice_paused'] = paused
+@@ -642,9 +670,9 @@
+         state['phase'] = 'running'
+         save_state(state)
+         # Keep the controller and indicator in the same service lifecycle.
+-        for label, executable, script, args in [
+-            ('speaking indicator', sys.executable, 'indicator.py', []),
+-            ('voice commands', sys.executable, 'voice.py', ['run']),
++        for label, executable, script, args, required in [
++            ('speaking indicator', sys.executable, 'indicator.py', [], False),
++            ('voice commands', sys.executable, 'voice.py', ['run'], True),
+         ]:
+             helper = await asyncio.create_subprocess_exec(
+                 executable, str(ROOT / script), *args,
+@@ -653,13 +681,17 @@
+             processes.append(helper)
+             tasks.append(asyncio.create_task(errors(helper, label)))
+ 
+-            async def helper_finished(proc=helper, name=label):
++            async def helper_finished(proc=helper, name=label, fatal=required):
+                 code = await proc.wait()
+                 if not stop.is_set():
+-                    raise RuntimeError(f'{name} exited with status {code}')
++                    if fatal:
++                        raise RuntimeError(f'{name} exited with status {code}')
++                    print(f'{name} exited with status {code}; Bridge continues without the optional indicator',
++                          file=sys.stderr, flush=True)
+ 
+             helper_task = asyncio.create_task(helper_finished())
+-            streams.append(helper_task)
++            if required:
++                streams.append(helper_task)
+             tasks.append(helper_task)
+         print('Bridge running. Browser microphone:', MIC_SOURCE, flush=True)
+         print('Browser speaker:', SPEAKER, flush=True)
+--- a/engines/bridge/microphone_transport.py
++++ b/engines/bridge/microphone_transport.py
+@@ -23,10 +23,14 @@
+         self.level = level
+         self.clock = clock
+         self.queue = asyncio.Queue(maxsize=6)
+-        state.update(microphone_dropped_bytes=0, microphone_queue_ms=0)
++        state.update(microphone_dropped_bytes=0, microphone_queue_ms=0,
++                     microphone_queue_overruns=0, microphone_stale_drops=0,
++                     microphone_queue_ms_max=0)
+ 
+-    def discard(self):
++    def discard(self, reason):
+         self.state['microphone_dropped_bytes'] += self.block_bytes
++        key = 'microphone_queue_overruns' if reason == 'overrun' else 'microphone_stale_drops'
++        self.state[key] += 1
+ 
+     async def read(self, source):
+         while True:
+@@ -35,16 +39,18 @@
+             self.state['microphone_rms'] = round(self.level(block), 6)
+             if self.queue.full():
+                 self.queue.get_nowait()
+-                self.discard()
++                self.discard('overrun')
+             self.queue.put_nowait((self.clock(), block))
+             self.state['microphone_queue_ms'] = self.queue.qsize() * 10
++            self.state['microphone_queue_ms_max'] = max(
++                self.state['microphone_queue_ms_max'], self.state['microphone_queue_ms'])
+ 
+     async def write(self, destination):
+         while True:
+             queued_at, block = await self.queue.get()
+             self.state['microphone_queue_ms'] = self.queue.qsize() * 10
+             if self.clock() - queued_at > .12:
+-                self.discard()
++                self.discard('stale')
+                 continue
+             destination.write(block)
+             await asyncio.wait_for(destination.drain(), 3)

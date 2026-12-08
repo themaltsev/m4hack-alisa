@@ -1,0 +1,34 @@
+--- a/browser_control.py
++++ b/browser_control.py
+@@ -57,9 +57,11 @@
+     async def start_display(self):
+         if self.display_proc and self.display_proc.poll() is None:
+             return
+-        visible_display = os.environ.get('ALISA_BROWSER_DISPLAY', '').strip()
++        visible_display = (os.environ.get('ALISA_BROWSER_DISPLAY', '').strip()
++                          or os.environ.get('DISPLAY', '').strip())
+         if visible_display:
+-            authority_value = os.environ.get('ALISA_BROWSER_XAUTHORITY', '').strip()
++            authority_value = (os.environ.get('ALISA_BROWSER_XAUTHORITY', '').strip()
++                               or os.environ.get('XAUTHORITY', '').strip())
+             authority = Path(authority_value).expanduser() if authority_value else None
+             if (not visible_display.startswith(':') or
+                     not visible_display[1:].split('.', 1)[0].isdigit()):
+--- a/browser_native_control.py
++++ b/browser_native_control.py
+@@ -284,11 +284,14 @@
+             'PULSE_SOURCE': MIC_SOURCE,
+             'PULSE_SINK': SPEAKER,
+             'DISPLAY': self.display_name,
+-            'XAUTHORITY': str(self.authority),
+             'XDG_SESSION_TYPE': 'x11',
+             'ALISA_BROWSER_SOCKET': str(socket_path),
+             'ALISA_BROWSER_TOKEN': token,
+         }
++        if self.authority is not None:
++            env['XAUTHORITY'] = str(self.authority)
++        else:
++            env.pop('XAUTHORITY', None)
+         env.pop('WAYLAND_DISPLAY', None)
+         args = [binary, '--user-data-dir=' + str(profile), '--load-extension=' + str(extension),
+                 '--ozone-platform=x11', '--no-first-run', '--no-default-browser-check',

@@ -1,0 +1,640 @@
+--- a/engines/native/native/voice_call.hpp
++++ b/engines/native/native/voice_call.hpp
+@@ -14,6 +14,8 @@
+ #include "effects.hpp"
+ #include "voice_state.hpp"
+ #include "probe_audio.hpp"
++#include "pcm_metrics.hpp"
++#include "voice_termination.hpp"
+ #include <rtc/rtc.hpp>
+ #include <opus.h>
+ #include <algorithm>
+@@ -24,10 +26,14 @@
+ #include <map>
+ #include <thread>
++#include <utility>
+ #include <sys/socket.h>
++#include <sys/stat.h>
++#include <unistd.h>
+ #include <sys/un.h>
+
+ struct CallOptions {
+     std::string voice="cove",device="default",microphone;
++    std::string test_phrase_capture_directory;
+     std::string conversation_id,parent_message_id,voice_session_id;
+     std::string synthetic_text="Проверка экспериментального клиента. Ответь одним словом: готово.";
+     std::string expected_reply="готов";
+@@ -51,8 +55,10 @@
+ #endif
+     std::mutex mutex;
+     std::mutex callback_mutex;bool accept_updates=true;
++    std::mutex diagnostics_mutex;
+     std::condition_variable changed;
+     std::atomic<bool> stop_requested{false},gathered{false},channel_open{false},failed{false};
++    VoiceStopOriginLatch stop_origin;
+     std::atomic<bool> assistant_seen{false},probe_reply_match{false};
+     std::atomic<bool> is_speaking{false};
+     std::atomic<bool> flush_output{false};
+@@ -87,6 +93,25 @@
+     Clock::time_point quiet_until{};
+     std::atomic<unsigned int> sent{0},decoded{0},nonzero{0};
+     std::atomic<unsigned int> audible_blocks{0};
++    std::atomic<uint64_t> uplink_pcm_squares{0},downlink_pcm_squares{0};
++    std::atomic<uint64_t> uplink_pcm_samples{0},downlink_pcm_samples{0};
++    std::atomic<unsigned int> uplink_pcm_peak{0},downlink_pcm_peak{0};
++    PcmMetrics vqe_output_pcm,live_opus_input_pcm,live_opus_decode_pcm;
++    PcmMetrics probe_opus_input_pcm,probe_opus_decode_pcm,neteq_output_pcm;
++    std::map<int,uint64_t> vqe_packet_samples;
++    uint64_t vqe_datagrams=0,vqe_samples=0,vqe_bad_datagrams=0,vqe_recv_gap_over_25ms=0;
++    int64_t vqe_max_recv_gap_us=0;Clock::time_point vqe_last_recv{};
++    uint64_t outbound_rtp_attempts=0,outbound_rtp_accepted=0,outbound_rtp_timestamp_errors=0;
++    uint64_t outbound_rtp_timestamp_last=0,outbound_send_gaps_over_25ms=0;
++    int64_t outbound_send_gap_max_us=0;Clock::time_point outbound_last_send{};
++    fs::path test_phrase_capture_directory,test_phrase_capture_path,test_phrase_capture_metadata_path;
++    std::string test_phrase_capture_id;
++    std::vector<int16_t> test_phrase_capture;
++    std::vector<std::pair<uint64_t,uint64_t>> test_phrase_capture_packet_times;
++    bool test_phrase_capture_armed=false,test_phrase_capture_ready=false,test_phrase_capture_failed=false;
++    uint64_t test_phrase_capture_sequence=0,test_phrase_capture_armed_ns=0;
++    uint64_t test_phrase_capture_first_sample_ns=0,test_phrase_capture_completed_ns=0;
++    static constexpr size_t test_phrase_capture_limit=16000*3;
+     std::atomic<unsigned int> loop_overruns{0},max_encode_us{0},max_write_us{0};
+     std::atomic<unsigned int> interruptions{0},starvation_events{0},starvation_blocks{0},speech_gap_blocks{0},tempo_blocks{0};
+     std::atomic<int> tempo_permille{1000},minimum_tempo_permille{1000},reserve_ms{0};
+@@ -96,6 +117,9 @@
+     std::atomic<unsigned int> max_receive_lock_us{0},max_publish_us{0};
+ #endif
+     std::atomic<bool> open_cue_played{false};
++    std::atomic<bool> audio_output_init_started{false},audio_output_init_complete{false};
++    std::atomic<unsigned int> open_cue_write_attempts{0},open_cue_writes_completed{0};
++    std::atomic<bool> active_audio_loop_started{false};
+     std::atomic<unsigned int> microphone_frames{0},microphone_nonzero{0},muted_frames{0},microphone_read_errors{0};
+     std::atomic<bool> microphone_bound{false};
+     std::atomic<unsigned int> uplink_rejected{0},probe_pcm_sent{0},probe_answer_blocks{0};
+@@ -147,6 +171,7 @@
+                 if(event_types.size()<64)++event_types[kind];
+                 if(kind=="goodbye")time_first(goodbye_ms);
+                 if(server_state.receive(kind,payload)){
++                    stop_origin.record(VoiceStopOrigin::server_event);
+                     failed=true;changed.notify_all();return;
+                 }
+                 if(options.probe&&options.probe_pcm.empty()){
+@@ -258,7 +283,8 @@
+         pc->onStateChange([weak](rtc::PeerConnection::State state){
+             if(auto self=weak.lock()){
+                 self->peer_state=state;
+-                if(state==rtc::PeerConnection::State::Failed||state==rtc::PeerConnection::State::Closed){self->failed=true;self->changed.notify_all();}
++                if(state==rtc::PeerConnection::State::Failed){self->stop_origin.record(VoiceStopOrigin::transport_failure);self->failed=true;self->changed.notify_all();}
++                if(state==rtc::PeerConnection::State::Closed){self->failed=true;self->changed.notify_all();}
+             }
+         });
+         pc->onIceStateChange([weak](rtc::PeerConnection::IceState state){
+@@ -289,12 +315,84 @@
+         pc->setLocalDescription();
+     }
+ public:
+-    explicit VoiceCall(CallOptions settings):options(std::move(settings)){
++    explicit VoiceCall(CallOptions settings):options(std::move(settings)),test_phrase_capture_directory(options.test_phrase_capture_directory){
+ #ifdef ALISA_USE_NETEQ
+         neteq.reset(alisa_neteq_create(80,600,-1));if(!neteq)throw std::runtime_error("neteq_init_failed");
+ #endif
+     }
+-    void stop(){stop_requested=true;changed.notify_all();std::lock_guard<std::mutex> lock(callback_mutex);accept_updates=false;}
++    void stop(VoiceStopOrigin origin){
++        stop_origin.record(origin);
++        stop_requested=true;changed.notify_all();std::lock_guard<std::mutex> lock(callback_mutex);accept_updates=false;
++    }
++    json start_test_phrase_capture(){
++        std::lock_guard<std::mutex> lock(diagnostics_mutex);
++        if(options.probe||test_phrase_capture_directory.empty())throw std::runtime_error("test_capture_unavailable");
++        if(test_phrase_capture_armed)throw std::runtime_error("test_capture_busy");
++        const auto now=Clock::now();
++        test_phrase_capture_armed_ns=static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count());
++        test_phrase_capture_id="vqe-"+std::to_string(getpid())+"-"+std::to_string(test_phrase_capture_armed_ns)+"-"+std::to_string(++test_phrase_capture_sequence);
++        test_phrase_capture_path=test_phrase_capture_directory/(test_phrase_capture_id+".pcm");
++        test_phrase_capture_metadata_path=test_phrase_capture_directory/(test_phrase_capture_id+".json");
++        test_phrase_capture.clear();test_phrase_capture.reserve(test_phrase_capture_limit);
++        test_phrase_capture_packet_times.clear();
++        test_phrase_capture_first_sample_ns=0;test_phrase_capture_completed_ns=0;
++        test_phrase_capture_ready=false;test_phrase_capture_failed=false;test_phrase_capture_armed=true;
++        return {{"ok",true},{"format","s16le_mono_16000"},{"sample_rate_hz",16000},
++            {"duration_ms",3000},{"max_samples",test_phrase_capture_limit},
++            {"capture_id",test_phrase_capture_id},{"armed_monotonic_ns",test_phrase_capture_armed_ns}};
++    }
++    void capture_vqe_locked(const short *samples,size_t count,Clock::time_point received_at){
++        if(!test_phrase_capture_armed)return;
++        const size_t take=std::min(count,test_phrase_capture_limit-test_phrase_capture.size());
++        if(!take)return;
++        const uint64_t receive_ns=static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(received_at.time_since_epoch()).count());
++        if(test_phrase_capture.empty())test_phrase_capture_first_sample_ns=receive_ns;
++        test_phrase_capture_packet_times.emplace_back(test_phrase_capture.size(),receive_ns);
++        test_phrase_capture.insert(test_phrase_capture.end(),samples,samples+take);
++        if(test_phrase_capture.size()<test_phrase_capture_limit)return;
++        test_phrase_capture_completed_ns=receive_ns;
++        /* O_EXCL makes even an unexpected id collision fail closed; never truncate an older capture. */
++        int fd=open(test_phrase_capture_path.c_str(),O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC,0600);
++        const size_t bytes=test_phrase_capture.size()*sizeof(int16_t);size_t offset=0;
++        bool pcm_ok=false;
++        if(fd>=0){
++            const char *data=reinterpret_cast<const char *>(test_phrase_capture.data());
++            while(offset<bytes){auto written=write(fd,data+offset,bytes-offset);if(written<=0)break;offset+=written;}
++            pcm_ok=offset==bytes&&fsync(fd)==0;
++            close(fd);
++            if(!pcm_ok)unlink(test_phrase_capture_path.c_str());
++        }
++        bool metadata_ok=false;
++        if(pcm_ok){
++            json packet_times=json::array();
++            for(const auto &stamp:test_phrase_capture_packet_times)
++                packet_times.push_back({stamp.first,stamp.second});
++            json metadata={{"schema",1},{"capture_id",test_phrase_capture_id},
++                {"format","s16le_mono"},{"sample_rate_hz",16000},
++                {"requested_duration_ms",3000},{"samples",test_phrase_capture.size()},
++                {"armed_monotonic_ns",test_phrase_capture_armed_ns},
++                {"first_sample_monotonic_ns",test_phrase_capture_first_sample_ns},
++                {"completed_monotonic_ns",test_phrase_capture_completed_ns},
++                {"packet_sample_offsets_receive_monotonic_ns",packet_times}};
++            const auto serialized=metadata.dump();size_t metadata_offset=0;
++            int metadata_fd=open(test_phrase_capture_metadata_path.c_str(),O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC,0600);
++            if(metadata_fd>=0){
++                while(metadata_offset<serialized.size()){
++                    auto written=write(metadata_fd,serialized.data()+metadata_offset,serialized.size()-metadata_offset);
++                    if(written<=0)break;
++                    metadata_offset+=written;
++                }
++                metadata_ok=metadata_offset==serialized.size()&&fsync(metadata_fd)==0;
++                close(metadata_fd);
++                if(!metadata_ok)unlink(test_phrase_capture_metadata_path.c_str());
++            }
++            if(!metadata_ok)unlink(test_phrase_capture_path.c_str());
++        }
++        test_phrase_capture_ready=pcm_ok&&metadata_ok;
++        test_phrase_capture_failed=!test_phrase_capture_ready;test_phrase_capture_armed=false;
++        test_phrase_capture.clear();
++        test_phrase_capture_packet_times.clear();
++    }
+     bool speaking()const{return is_speaking;}
+     void check(){relay_text("Проверка автономного клиента на колонке. Ответь только: автономный режим готов.");}
+     void interrupt(){
+@@ -305,6 +359,7 @@
+     }
+     json stats(){
+         std::lock_guard<std::mutex> lock(mutex);
++        std::lock_guard<std::mutex> diagnostic_lock(diagnostics_mutex);
+         json result={{"received",playout.received},{"late",playout.late},{"concealed",playout.concealed},
+             {"sent",sent.load()},{"decoded",decoded.load()},{"nonzero",nonzero.load()},
+             {"audible_blocks",audible_blocks.load()},
+@@ -326,7 +381,45 @@
+             {"jitter_ms",static_cast<int>(playout.jitter_us/1000)},{"prefill_ms",playout.target_ms()},
+             {"loop_overruns",loop_overruns.load()},{"max_encode_us",max_encode_us.load()},{"max_write_us",max_write_us.load()},
+             {"open_cue_played",open_cue_played.load()},
++            {"audio_output_init_started",audio_output_init_started.load()},
++            {"audio_output_init_complete",audio_output_init_complete.load()},
++            {"open_cue_write_attempts",open_cue_write_attempts.load()},
++            {"open_cue_writes_completed",open_cue_writes_completed.load()},
++            {"active_audio_loop_started",active_audio_loop_started.load()},
+             {"identity_shapes",identity_shapes},{"rss_kib",rss_kib()}};
++        const char *termination_cause=server_state.ended?"server_event":
++            (failed.load()?"transport_failure":(stop_origin.get()==VoiceStopOrigin::run_complete?"run_complete":
++                (stop_requested.load()?"local_stop":"not_stopped")));
++        result["termination"]={{"cause",termination_cause},
++            {"stop_origin",voice_stop_origin_name(stop_origin.get())},
++            {"server_ended",server_state.ended},{"terminal_event",server_state.last_terminal_event},
++            {"peer_state",peer_name(peer_state.load())},{"error_code",server_state.error}};
++        const auto up_count=uplink_pcm_samples.load(),down_count=downlink_pcm_samples.load();
++        result["pcm_levels"]={{"uplink_samples",up_count},
++            {"uplink_rms",up_count?std::sqrt(double(uplink_pcm_squares.load())/up_count):0.0},
++            {"uplink_peak",uplink_pcm_peak.load()},{"downlink_samples",down_count},
++            {"downlink_rms",down_count?std::sqrt(double(downlink_pcm_squares.load())/down_count):0.0},
++            {"downlink_peak",downlink_pcm_peak.load()}};
++        result["pcm_metrics"]={{"live_vqe",{{"vqe_output",vqe_output_pcm.to_json()},
++                {"opus_input",live_opus_input_pcm.to_json()},{"opus_local_decode",live_opus_decode_pcm.to_json()}}},
++            {"synthetic_pcm_probe",{{"opus_input",probe_opus_input_pcm.to_json()},
++                {"opus_local_decode",probe_opus_decode_pcm.to_json()}}},
++            {"neteq_output",neteq_output_pcm.to_json()}};
++        result["microphone_continuity"]={{"datagrams",vqe_datagrams},{"samples",vqe_samples},
++            {"bad_datagrams",vqe_bad_datagrams},{"packet_sample_counts",vqe_packet_samples},
++            {"recv_gaps_over_25ms",vqe_recv_gap_over_25ms},{"max_recv_gap_us",vqe_max_recv_gap_us}};
++        result["outbound_rtp"]={{"attempts",outbound_rtp_attempts},{"accepted",outbound_rtp_accepted},
++            {"timestamp_step_errors",outbound_rtp_timestamp_errors},
++            {"last_timestamp",outbound_rtp_timestamp_last},{"send_gaps_over_25ms",outbound_send_gaps_over_25ms},
++            {"max_send_gap_us",outbound_send_gap_max_us},{"expected_timestamp_step",960}};
++        result["test_phrase_capture"]={{"armed",test_phrase_capture_armed},
++            {"ready",test_phrase_capture_ready},{"failed",test_phrase_capture_failed},
++            {"capture_id",test_phrase_capture_id},{"sample_rate_hz",16000},
++            {"requested_duration_ms",3000},
++            {"armed_monotonic_ns",test_phrase_capture_armed_ns},
++            {"first_sample_monotonic_ns",test_phrase_capture_first_sample_ns},
++            {"completed_monotonic_ns",test_phrase_capture_completed_ns},
++            {"samples_written",test_phrase_capture_ready?test_phrase_capture_limit:0}};
+         result["server_close"]=server_state.close;result["last_server_state"]=server_state.last_state;
+         result["milestones_ms"]={{"channel_open",channel_open_ms.load()},{"first_mic_frame",first_mic_ms.load()},
+             {"first_uplink",first_uplink_ms.load()},{"first_nonzero_uplink",first_speech_ms.load()},
+@@ -397,6 +485,9 @@
+         std::unique_ptr<OpusEncoder,decltype(&opus_encoder_destroy)> encoder(
+             opus_encoder_create(16000,1,OPUS_APPLICATION_VOIP,&error),opus_encoder_destroy);
+         if(!encoder||error)throw std::runtime_error("codec_init_failed");
++        std::unique_ptr<OpusDecoder,decltype(&opus_decoder_destroy)> local_encoder_decoder(
++            opus_decoder_create(16000,1,&error),opus_decoder_destroy);
++        if(!local_encoder_decoder||error)throw std::runtime_error("diagnostic_codec_init_failed");
+ #ifndef ALISA_USE_NETEQ
+         std::unique_ptr<OpusDecoder,decltype(&opus_decoder_destroy)> decoder(
+             opus_decoder_create(48000,2,&error),opus_decoder_destroy);
+@@ -415,10 +506,13 @@
+             if(bind(input_owner.fd,reinterpret_cast<sockaddr *>(&addr),sizeof(addr))<0)throw std::runtime_error("microphone_bind_failed");
+             microphone_bound=true;
+         }
++        audio_output_init_started=true;
+         PcmOutput output(options.device.c_str());
++        audio_output_init_complete=true;
+         if(!options.probe){
+             int block=0;
+-            for(;block<10&&!failed&&!stop_requested&&!stopping;++block){short samples[1920];mode_cue_block(true,block,samples);output.write(samples,960);}
++            for(;block<10&&!failed&&!stop_requested&&!stopping;++block){short samples[1920];mode_cue_block(true,block,samples);
++                ++open_cue_write_attempts;output.write(samples,960);++open_cue_writes_completed;}
+             open_cue_played=block==10;
+         }
+         {
+@@ -429,6 +523,7 @@
+                 throw std::runtime_error(server_state.error.empty()?"call_cancelled":server_state.error);
+             if(options.connected)options.connected();
+         }
++        active_audio_loop_started=true;
+         auto start=Clock::now(),tick=start;
+         bool asked=false;bool starving=false;
+ #ifndef ALISA_USE_NETEQ
+@@ -456,8 +551,24 @@
+                     if(count<0&&errno!=EAGAIN&&errno!=EWOULDBLOCK&&errno!=EINTR)++microphone_read_errors;
+                     if(count<=0)break;
+                     ++microphone_frames;
++                    const auto received_at=Clock::now();
++                    if(count%static_cast<ssize_t>(sizeof(short))||count>static_cast<ssize_t>(sizeof(block))){
++                        std::lock_guard<std::mutex> diagnostic_lock(diagnostics_mutex);++vqe_bad_datagrams;continue;
++                    }
++                    const size_t sample_count=static_cast<size_t>(count)/sizeof(short);
++                    {
++                        std::lock_guard<std::mutex> diagnostic_lock(diagnostics_mutex);
++                        if(vqe_last_recv!=Clock::time_point{}){
++                            const auto gap=std::chrono::duration_cast<std::chrono::microseconds>(received_at-vqe_last_recv).count();
++                            if(gap>vqe_max_recv_gap_us)vqe_max_recv_gap_us=gap;
++                            if(gap>25000)++vqe_recv_gap_over_25ms;
++                        }
++                        vqe_last_recv=received_at;++vqe_datagrams;vqe_samples+=sample_count;
++                        ++vqe_packet_samples[static_cast<int>(sample_count)];
++                        vqe_output_pcm.add(block,sample_count);capture_vqe_locked(block,sample_count,received_at);
++                    }
+                     time_first(first_mic_ms);
+-                    for(int j=0;j<count/2;++j)microphone.push_back(block[j]);
++                    for(size_t j=0;j<sample_count;++j)microphone.push_back(block[j]);
+                 }
+                 while(microphone.size()>640)microphone.pop_front();
+                 for(int i=0;i<320&&!microphone.empty();++i){in[i]=microphone.front();microphone.pop_front();}
+@@ -475,13 +586,45 @@
+             }
+             const bool fixture_frame=!probe_audio.finished()&&track->isOpen()&&
+                 Clock::now()-start>=std::chrono::milliseconds(500)&&probe_audio.next(in);
++            if(fixture_frame||input_owner.fd>=0){
++                std::lock_guard<std::mutex> diagnostic_lock(diagnostics_mutex);
++                if(fixture_frame)probe_opus_input_pcm.add(in,320);
++                else live_opus_input_pcm.add(in,320);
++            }
++            uint64_t uplink_power=0;unsigned int uplink_peak=0;
++            for(int16_t value:in){const auto magnitude=static_cast<unsigned int>(std::abs(int(value)));
++                uplink_peak=std::max(uplink_peak,magnitude);uplink_power+=uint64_t(value)*uint64_t(value);}
++            uplink_pcm_squares+=uplink_power;uplink_pcm_samples+=320;
++            auto old_peak=uplink_pcm_peak.load();while(old_peak<uplink_peak&&!uplink_pcm_peak.compare_exchange_weak(old_peak,uplink_peak)){}
+             auto encode_start=Clock::now();
+             int size=opus_encode(encoder.get(),in,320,encoded,sizeof(encoded));
+             unsigned int encode_us=std::chrono::duration_cast<std::chrono::microseconds>(Clock::now()-encode_start).count();
+             max_encode_us=std::max(max_encode_us.load(),encode_us);
++            if(size>0){
++                int16_t local_pcm[320]{};
++                const int local_count=opus_decode(local_encoder_decoder.get(),encoded,size,local_pcm,320,0);
++                if(local_count==320){
++                    std::lock_guard<std::mutex> diagnostic_lock(diagnostics_mutex);
++                    if(fixture_frame)probe_opus_decode_pcm.add(local_pcm,local_count);
++                    else if(input_owner.fd>=0)live_opus_decode_pcm.add(local_pcm,local_count);
++                }
++            }
+             if(size>0&&track->isOpen()){
+                 rtp_config->timestamp+=960;
++                const auto send_at=Clock::now();
++                {
++                    std::lock_guard<std::mutex> diagnostic_lock(diagnostics_mutex);
++                    if(outbound_rtp_attempts&&static_cast<uint32_t>(rtp_config->timestamp-outbound_rtp_timestamp_last)!=960)
++                        ++outbound_rtp_timestamp_errors;
++                    if(outbound_last_send!=Clock::time_point{}){
++                        const auto gap=std::chrono::duration_cast<std::chrono::microseconds>(send_at-outbound_last_send).count();
++                        if(gap>outbound_send_gap_max_us)outbound_send_gap_max_us=gap;
++                        if(gap>25000)++outbound_send_gaps_over_25ms;
++                    }
++                    outbound_last_send=send_at;outbound_rtp_timestamp_last=rtp_config->timestamp;++outbound_rtp_attempts;
++                }
+                 const bool accepted=track->send(reinterpret_cast<const rtc::byte *>(encoded),static_cast<size_t>(size));
++                if(accepted){std::lock_guard<std::mutex> diagnostic_lock(diagnostics_mutex);++outbound_rtp_accepted;}
+                 ++sent;
+                 if(accepted){
+                     time_first(first_uplink_ms);
+@@ -550,6 +693,9 @@
+             if(sound)++nonzero;
+             int peak=0;long long power=0;
+             for(short value:samples){peak=std::max(peak,std::abs(int(value)));power+=int(value)*int(value);}
++            {std::lock_guard<std::mutex> diagnostic_lock(diagnostics_mutex);neteq_output_pcm.add(samples,1920);}
++            downlink_pcm_squares+=static_cast<uint64_t>(power);downlink_pcm_samples+=1920;
++            auto old_down_peak=downlink_pcm_peak.load();while(old_down_peak<static_cast<unsigned int>(peak)&&!downlink_pcm_peak.compare_exchange_weak(old_down_peak,static_cast<unsigned int>(peak))){}
+             if(power>1920LL*128*128){
+                 last_speech=Clock::now();++audible_blocks;
+                 if(!options.probe_pcm.empty()&&first_speech_ms.load()>=0)++probe_answer_blocks;
+@@ -573,16 +719,18 @@
+             }
+             tick+=std::chrono::milliseconds(20);std::this_thread::sleep_until(tick);
+         }
+-        json result=stats();result["underruns"]=output.underruns;
+         const bool input_sent=options.probe_pcm.empty()||(probe_audio.finished()&&
+             probe_pcm_sent==(options.probe_pcm.size()+319)/320&&first_speech_ms>=0);
+         const auto answer_blocks=options.probe_pcm.empty()?audible_blocks.load():probe_answer_blocks.load();
++        const bool stop_was_requested=stop_requested.load();
++        stop(VoiceStopOrigin::run_complete);
++        json result=stats();result["underruns"]=output.underruns;
+         result["success"]=!failed&&input_sent&&answer_blocks>8&&assistant_seen;
+         {std::lock_guard<std::mutex> lock(mutex);result["identity"]=identity;
+             if(!server_state.error.empty())result["error"]=server_state.error;
+-            else if(!input_sent&&!failed&&!stop_requested&&!stopping)result["error"]="probe_pcm_incomplete";
++            else if(!input_sent&&!failed&&!stop_was_requested&&!stopping)result["error"]="probe_pcm_incomplete";
+             if(options.probe&&options.probe_pcm.empty())result["synthetic_caption"]=probe_caption;}
+-        stop();pc->close();return result;
+-    }
+-    ~VoiceCall(){stop();if(pc)pc->close();}
++        pc->close();return result;
++    }
++    ~VoiceCall(){stop(VoiceStopOrigin::destructor);if(pc)pc->close();}
+ };
+--- a/engines/native/native/voice_state.hpp
++++ b/engines/native/native/voice_state.hpp
+@@ -8,7 +8,7 @@
+ struct VoiceServerState {
+     using json=nlohmann::json;
+     bool ended=false;
+-    std::string error,last_state="unknown";
++    std::string error,last_state="unknown",last_terminal_event="none";
+     json close=json::object();
+
+     static std::string code(const json &payload,const char *field,
+@@ -24,6 +24,7 @@
+         if(kind=="state_update")
+             last_state=code(payload,"new_state",{"listening","thinking","speaking","idle"});
+         if(kind=="goodbye"){
++            last_terminal_event="goodbye";
+             auto reason=code(payload,"reason",{"error","cap_reached","normal","client_request","timeout","session_expired"});
+             auto detail=code(payload,"detail",{"internal_error","upstream_error","server_error","unauthorized",
+                 "quota_exceeded","rate_limit_exceeded","invalid_session","invalid_model","unsupported_country"});
+@@ -37,6 +38,7 @@
+             }
+             ended=true;
+         }else if(kind=="error"||kind=="session.error"){
++            last_terminal_event=kind=="error"?"error":"session.error";
+             error="voice_session_ended";ended=true;
+         }
+         return ended;
+--- a/engines/native/native/daemon.hpp
++++ b/engines/native/native/daemon.hpp
+@@ -69,6 +69,11 @@
+                 options.voice=settings.view().value("voice",std::string("cove"));
+                 options.device=test_mode?"null":"default";
+                 if(!test_mode)options.microphone=(runtime_directory/"microphone.sock").string();
++                if(!test_mode){
++                    auto capture_dir=state/"diagnostics";fs::create_directories(capture_dir);
++                    fs::permissions(capture_dir,fs::perms::owner_all,fs::perm_options::replace);
++                    options.test_phrase_capture_directory=capture_dir.string();
++                }
+                 options.conversation_id=entry.value("conversation_id",std::string());
+                 options.parent_message_id=entry.value("parent_message_id",std::string());
+                 options.voice_session_id=entry.value("voice_session_id",std::string());
+@@ -87,15 +92,20 @@
+             }catch(const std::exception &exc){
+                 std::string reason=safe_error(exc);
+                 json diagnostic=json::object();
+-                if(active){active->stop();diagnostic=active->stats();
+-                    diagnostic["success"]=false;diagnostic["error"]=reason;}
++                if(active){active->stop(VoiceStopOrigin::exception_cleanup);diagnostic=active->stats();
++                    diagnostic["success"]=false;diagnostic["error"]=reason;
++                    if(!diagnostic.contains("termination"))diagnostic["termination"]=json::object();
++                    diagnostic["termination"]["daemon_exception_code"]=reason;
++                    if(!diagnostic["termination"].value("server_ended",false)&&
++                       diagnostic["termination"].value("cause",std::string())!="transport_failure")
++                        diagnostic["termination"]["cause"]="native_exception";}
+                 std::lock_guard<std::mutex> lock(mutex);
+                 last_stats=std::move(diagnostic);
+                 if(reason!="call_cancelled"&&reason!="https_transport_42")error=reason;
+             }
+             // Close an early-failed PeerConnection before returning the device
+             // to Alice; no callbacks from this call should outlive cleanup.
+-            if(active)active->stop();
++            if(active)active->stop(VoiceStopOrigin::run_complete);
+             {std::lock_guard<std::mutex> lock(mutex);call.reset();}
+             active.reset();
+             if(agent)agent->idle();
+@@ -123,7 +133,7 @@
+                     if(active)active->interrupt();
+                 }
+                 if(name=="agent_exit"||name=="heartbeat_timeout"||name=="focus_error"){
+-                    std::lock_guard<std::mutex> lock(mutex);if(call)call->stop();error="station_agent_unavailable";
++                    std::lock_guard<std::mutex> lock(mutex);if(call)call->stop(VoiceStopOrigin::agent_shutdown);error="station_agent_unavailable";
+                     preparing_cancel=true;ending=true;stopping=true;changed.notify_all();
+                 }
+             });
+@@ -165,6 +175,11 @@
+             {std::lock_guard<std::mutex> lock(mutex);if(phase!="active"||!call)throw std::runtime_error("voice_not_connected");active=call;}
+             active->check();return {{"ok",true},{"synthetic_input",true}};
+         }
++        if(action=="capture_test_phrase"){
++            std::shared_ptr<VoiceCall> active;
++            {std::lock_guard<std::mutex> lock(mutex);if(phase!="active"||!call)throw std::runtime_error("voice_not_connected");active=call;}
++            return active->start_test_phrase_capture();
++        }
+         if(action=="voice"){settings.voice(request.value("voice",std::string()));return {{"ok",true}};}
+         if(action=="led"){
+             auto style=request.value("style",std::string());
+@@ -177,7 +192,7 @@
+         std::lock_guard<std::mutex> lock(mutex);
+         if(action=="open"&&(phase=="connecting"||phase=="active"))return {{"ok",true},{"already_open",true}};
+         if(action=="select"&&request.value("chat_id",std::string()).empty())throw std::runtime_error("missing_chat");
+-        if(call)call->stop();
++        if(call)call->stop(voice_command?VoiceStopOrigin::voice_command:VoiceStopOrigin::control_command);
+         preparing_cancel=true;++generation;
+         requests.clear();
+         if(action=="close"){
+@@ -191,7 +206,7 @@
+     }
+     ~VoiceDaemon(){
+         ending=true;preparing_cancel=true;changed.notify_all();
+-        {std::lock_guard<std::mutex> lock(mutex);if(call)call->stop();}
++        {std::lock_guard<std::mutex> lock(mutex);if(call)call->stop(VoiceStopOrigin::daemon_shutdown);}
+         if(worker.joinable())worker.join();if(heartbeat.joinable())heartbeat.join();agent.reset();
+     }
+ };
+--- a/engines/native/native/main.cpp
++++ b/engines/native/native/main.cpp
+@@ -59,7 +59,7 @@
+         if(action=="status"){
+             std::cout<<control_request(state,json::object()).dump(2)<<"\n";return 0;
+         }
+-        if(action=="open"||action=="new"||action=="close"||action=="previous"||action=="select"||action=="voice"||action=="check"||action=="led"){
++        if(action=="open"||action=="new"||action=="close"||action=="previous"||action=="select"||action=="voice"||action=="check"||action=="led"||action=="capture_test_phrase"){
+             json request={{"action",action}};
+             if(action=="voice"||action=="select"||action=="led"){
+                 if(argc<4)throw std::runtime_error("missing_argument");
+@@ -96,7 +96,10 @@
+         auto call=std::make_shared<VoiceCall>(std::move(options));
+         json result;
+         try{result=call->run(auth);}
+-        catch(const std::exception &exc){call->stop();result=call->stats();
++        catch(const std::exception &exc){call->stop(VoiceStopOrigin::exception_cleanup);result=call->stats();
++            if(!result.contains("termination")||!result["termination"].contains("cause")||
++               (result["termination"]["cause"]!="server_event"&&result["termination"]["cause"]!="transport_failure"))
++                result["termination"]["cause"]="native_exception";
+             result["success"]=false;result["error"]=safe_error(exc);}
+         call.reset();
+         if(audio_probe){
+@@ -104,8 +107,9 @@
+             for(const char *key:{"probe_input","success","error","connection","last_server_state",
+                 "server_close","milestones_ms","sent","uplink_rejected","received","microphone_frames",
+                 "probe_pcm_frames_sent","probe_pcm_frames_expected","probe_answer_blocks",
+-                "probe_reply_match","audible_blocks","alsa_underruns"})
++                "probe_reply_match","assistant_text_seen","event_types","audible_blocks","alsa_underruns",
++                "pcm_metrics","outbound_rtp","microphone_continuity","termination","neteq"})
+                 if(result.contains(key))report[key]=result[key];
+             std::cout<<report.dump(2)<<"\n";return report.value("success",false)?0:2;
+         }
+--- /dev/null
++++ b/engines/native/native/pcm_metrics.hpp
+@@ -0 +1,57 @@
++#pragma once
++#include <nlohmann/json.hpp>
++#include <array>
++#include <cmath>
++#include <cstdint>
++
++// Aggregate only. This deliberately stores neither PCM nor transcript data.
++struct PcmMetrics {
++    uint64_t samples=0,clipped_samples=0,near_silence_samples=0,frames=0;
++    uint64_t square_sum=0;
++    int64_t signed_sum=0;
++    uint32_t peak=0;
++    std::array<uint64_t,128> frame_rms_hist{};
++
++    void add(const int16_t *input,size_t count){
++        if(!input||!count)return;
++        uint64_t frame_power=0;
++        uint32_t frame_peak=0;
++        for(size_t i=0;i<count;++i){
++            const int32_t value=input[i];
++            const uint32_t magnitude=static_cast<uint32_t>(value<0?-value:value);
++            signed_sum+=value;square_sum+=uint64_t(magnitude)*magnitude;
++            if(magnitude>peak)peak=magnitude;
++            if(magnitude>frame_peak)frame_peak=magnitude;
++            if(magnitude<=64)++near_silence_samples;
++            if(magnitude>=32760)++clipped_samples;
++            frame_power+=uint64_t(magnitude)*magnitude;
++        }
++        samples+=count;++frames;
++        const double frame_rms=std::sqrt(static_cast<double>(frame_power)/count);
++        const unsigned int bucket=std::min(127u,static_cast<unsigned int>(std::log2(frame_rms+1.0)*8.0));
++        ++frame_rms_hist[bucket];
++    }
++
++    double rms()const{return samples?std::sqrt(static_cast<double>(square_sum)/samples):0.0;}
++    double dc_offset()const{return samples?static_cast<double>(signed_sum)/samples:0.0;}
++    double silence_fraction()const{return samples?static_cast<double>(near_silence_samples)/samples:0.0;}
++    double clipping_fraction()const{return samples?static_cast<double>(clipped_samples)/samples:0.0;}
++    double frame_rms_p10()const{
++        if(!frames)return 0.0;
++        const uint64_t target=(frames+9)/10;uint64_t cumulative=0;
++        for(size_t i=0;i<frame_rms_hist.size();++i){
++            cumulative+=frame_rms_hist[i];
++            if(cumulative>=target)return std::pow(2.0,static_cast<double>(i)/8.0)-1.0;
++        }
++        return 0.0;
++    }
++    nlohmann::json to_json()const{
++        return {{"samples",samples},{"frames",frames},{"rms",rms()},{"peak",peak},
++            {"dc_offset",dc_offset()},{"clipped_samples",clipped_samples},
++            {"clipping_fraction",clipping_fraction()},{"near_silence_samples",near_silence_samples},
++            {"silence_fraction",silence_fraction()},
++            // P10 is a bounded low-level proxy, not a VAD or calibrated noise measurement.
++            {"frame_rms_p10_proxy",frame_rms_p10()}};
++    }
++};
+--- /dev/null
++++ b/engines/native/native/voice_termination.hpp
+@@ -0 +1,33 @@
++#pragma once
++#include <atomic>
++#include <cstdint>
++
++enum class VoiceStopOrigin : uint8_t {
++    none,voice_command,control_command,agent_shutdown,daemon_shutdown,
++    exception_cleanup,run_complete,destructor,server_event,transport_failure
++};
++
++inline const char *voice_stop_origin_name(VoiceStopOrigin value){
++    switch(value){
++        case VoiceStopOrigin::voice_command:return "voice_command";
++        case VoiceStopOrigin::control_command:return "control_command";
++        case VoiceStopOrigin::agent_shutdown:return "agent_shutdown";
++        case VoiceStopOrigin::daemon_shutdown:return "daemon_shutdown";
++        case VoiceStopOrigin::exception_cleanup:return "exception_cleanup";
++        case VoiceStopOrigin::run_complete:return "run_complete";
++        case VoiceStopOrigin::destructor:return "destructor";
++        case VoiceStopOrigin::server_event:return "server_event";
++        case VoiceStopOrigin::transport_failure:return "transport_failure";
++        default:return "none";
++    }
++}
++
++struct VoiceStopOriginLatch {
++    std::atomic<VoiceStopOrigin> value{VoiceStopOrigin::none};
++    void record(VoiceStopOrigin origin){
++        VoiceStopOrigin expected=VoiceStopOrigin::none;
++        value.compare_exchange_strong(expected,origin);
++    }
++    VoiceStopOrigin get()const{return value.load();}
++};
+--- /dev/null
++++ b/engines/native/tests/audio_diagnostics.cpp
+@@ -0,0 +1,35 @@
++#include "pcm_metrics.hpp"
++#include "voice_termination.hpp"
++#include <array>
++#include <cassert>
++#include <cmath>
++#include <iostream>
++#include <string>
++
++int main(){
++    PcmMetrics silence;
++    std::array<int16_t,160> zero{};
++    silence.add(zero.data(),zero.size());
++    auto j=silence.to_json();
++    assert(j["samples"]==160 && j["frames"]==1);
++    assert(j["rms"]==0.0 && j["peak"]==0);
++    assert(j["silence_fraction"]==1.0 && j["clipping_fraction"]==0.0);
++
++    PcmMetrics signal;
++    std::array<int16_t,8> values{-32768,-1000,-100,0,64,100,1000,32767};
++    signal.add(values.data(),values.size());
++    assert(signal.peak==32768);
++    assert(signal.clipped_samples==2);
++    assert(signal.near_silence_samples==2);
++    assert(signal.dc_offset()==(static_cast<double>(-32768-1000-100+0+64+100+1000+32767)/8.0));
++    assert(signal.rms()>0.0 && signal.frame_rms_p10()>0.0);
++
++    VoiceStopOriginLatch origin;
++    origin.record(VoiceStopOrigin::control_command);
++    origin.record(VoiceStopOrigin::exception_cleanup);
++    assert(origin.get()==VoiceStopOrigin::control_command);
++    VoiceStopOriginLatch exception_origin;
++    exception_origin.record(VoiceStopOrigin::exception_cleanup);
++    assert(std::string(voice_stop_origin_name(exception_origin.get()))=="exception_cleanup");
++    std::cout<<"PCM aggregate metrics and first-stop-origin latch: passed\n";
++}

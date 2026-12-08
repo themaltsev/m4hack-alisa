@@ -1,0 +1,90 @@
+--- a/browser_native_control.py
++++ b/browser_native_control.py
+@@ -469,7 +469,8 @@
+             const active=labels.some(x=>/end.*(call|voice)|exit.*voice|leave.*(call|voice)|заверш.*(голос|разговор)|законч.*(голос|разговор)/i.test(x));
+             const peers=Array.isArray(window.__aliceBridgePeerConnections)?window.__aliceBridgePeerConnections:[];
+             const pc=peers.map(p=>({connectionState:p.connectionState,iceConnectionState:p.iceConnectionState,
+-                signalingState:p.signalingState,receivers:p.getReceivers().map(r=>({kind:r.track?.kind||null,
++                signalingState:p.signalingState,senders:p.getSenders().map(r=>({kind:r.track?.kind||null,
++                readyState:r.track?.readyState||null})),receivers:p.getReceivers().map(r=>({kind:r.track?.kind||null,
+                 readyState:r.track?.readyState||null,muted:r.track?.muted??null,enabled:r.track?.enabled??null}))}));
+             const live=pc.some(p=>p.connectionState!=='closed');
+             return {voice_ui_active:active,peer_connections:pc,tracked_peer_count:peers.length,
+@@ -500,6 +501,21 @@
+                 return last
+             await asyncio.sleep(.2)
+         return last
++
++    async def _close_voice_peer_connections(self):
++        """Close only Bridge-tracked peers, after Voice UI has ended; never reload the tab."""
++        return await self.evaluate("""(()=>{
++            const peers=Array.isArray(window.__aliceBridgePeerConnections)?window.__aliceBridgePeerConnections:[];
++            let closed=0;
++            for(const pc of peers){
++              if(pc.connectionState==='closed')continue;
++              for(const t of [...pc.getSenders(),...pc.getReceivers()].map(x=>x.track).filter(Boolean)){
++                try{if(t.kind==='audio')t.stop()}catch(e){}
++              }
++              try{pc.close();closed++}catch(e){}
++            }
++            return {closed,peer_count:peers.length,states:peers.map(p=>p.connectionState)};
++        })()""")
+ 
+     async def end_voice(self):
+         """End Voice and confirm WebRTC and microphone teardown without reloading Chromium."""
+@@ -518,6 +534,7 @@
+         initial = await self.inspect_voice_session()
+         observed = ('voice_ui_active', 'webrtc_active', 'microphone_capture_active')
+         clicked = False
++        forced = {'closed': 0}
+         if all(initial.get(key) is False for key in observed):
+             # An already-idle session needs no grace-period wait.
+             state = initial
+@@ -525,7 +542,24 @@
+         else:
+             if any(initial.get(key) is True for key in observed):
+                 clicked = await self._click_voice_end()
+-            state = await self._wait_voice_session_ended(1.35)
++            # Wait for the application-level Voice UI to leave first. Closing
++            # Bridge-tracked peers before that point could interrupt a live UI.
++            deadline = time.monotonic() + 0.55
++            state = initial
++            while time.monotonic() < deadline:
++                try:
++                    state = await self.inspect_voice_session()
++                except Exception:
++                    state = {}
++                if state.get('voice_ui_active') is False:
++                    break
++                await asyncio.sleep(0.1)
++            if state.get('voice_ui_active') is False and state.get('webrtc_active') is True:
++                try:
++                    forced = await self._close_voice_peer_connections() or forced
++                except Exception:
++                    pass
++            state = await self._wait_voice_session_ended(0.8)
+             confirmed = (state.get('voice_ui_active') is False
+                          and state.get('webrtc_active') is False
+                          and state.get('microphone_capture_active') is False)
+@@ -535,4 +569,9 @@
+                 'webrtc_ended': state.get('webrtc_active') is False,
+                 'confirmed': confirmed, 'retry_count': 0, 'tab_reloaded': False,
+                 'peer_count': state.get('tracked_peer_count'),
++                'forced_peer_closes': forced.get('closed', 0),
++                'active_peer_count': sum(1 for p in state.get('peer_connections', [])
++                                         if p.get('connectionState') != 'closed'),
++                'closed_peer_count': sum(1 for p in state.get('peer_connections', [])
++                                         if p.get('connectionState') == 'closed'),
+                 'rtc_audio': state.get('rtc_audio', [])}
+--- a/voice.py
++++ b/voice.py
+@@ -297,7 +297,8 @@
+                 status['last_close_capture_released'] = bool(release.get('capture_released'))
+                 status['last_close_lifecycle'] = {key: release.get(key) for key in
+                     ('confirmed', 'voice_ui_ended', 'webrtc_ended', 'capture_released',
+-                     'retry_count', 'tab_reloaded', 'peer_count', 'rtc_audio')}
++                     'retry_count', 'tab_reloaded', 'peer_count', 'forced_peer_closes',
++                     'active_peer_count', 'closed_peer_count', 'rtc_audio')}
+                 if was_active and not spoken:
+                     await cancel_native()
+                 if release.get('confirmed'):
