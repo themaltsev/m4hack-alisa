@@ -3,7 +3,7 @@
 # markers and emitted once per interval index.
 
 function allowed_event(v) {
-    return index("|session_bootstrap|startup_telemetry|state_update|thinking_update|relay_message_processed|spawn_update|goodbye|error|session.error|input_audio_buffer.speech_started|input_audio_buffer.speech_stopped|input_audio_buffer.committed|conversation.item.input_audio_transcription.delta|conversation.item.input_audio_transcription.completed|conversation.item.input_audio_transcription.failed|response.created|response.output_item.added|response.audio.delta|response.audio.done|response.done|", "|" v "|") > 0
+    return index("|speech_started|speech_stopped|server_vad|input_audio_buffer.timeout_triggered|input_audio_buffer.cleared|response.cancelled|chat_message_delta|session_bootstrap|startup_telemetry|state_update|thinking_update|relay_message_processed|spawn_update|goodbye|error|session.error|input_audio_buffer.speech_started|input_audio_buffer.speech_stopped|input_audio_buffer.committed|conversation.item.input_audio_transcription.delta|conversation.item.input_audio_transcription.completed|conversation.item.input_audio_transcription.failed|response.created|response.output_item.added|response.audio.delta|response.audio.done|response.done|", "|" v "|") > 0
 }
 
 function safe_enum(key, v) {
@@ -15,6 +15,7 @@ function safe_enum(key, v) {
 }
 
 function save_pcm(idx, mono, pre_rms, pre_peak, pre_samples, vqe_rms, vqe_peak, vqe_samples) {
+    if (mono !~ /^[0-9]+$/ || pre_samples !~ /^[0-9]+$/ || vqe_samples !~ /^[0-9]+$/ || pre_rms !~ /^-?[0-9]+([.][0-9]+)?([eE][+-]?[0-9]+)?$/ || pre_peak !~ /^-?[0-9]+([.][0-9]+)?([eE][+-]?[0-9]+)?$/ || vqe_rms !~ /^-?[0-9]+([.][0-9]+)?([eE][+-]?[0-9]+)?$/ || vqe_peak !~ /^-?[0-9]+([.][0-9]+)?([eE][+-]?[0-9]+)?$/) return
     pcm_count++
     pcm_index[pcm_count] = idx
     pcm_mono[pcm_count] = mono
@@ -33,16 +34,16 @@ function save_pcm(idx, mono, pre_rms, pre_peak, pre_samples, vqe_rms, vqe_peak, 
         section_rms = section_peak = section_samples = ""
         next
     }
-    if (line ~ /^"(event_type|protocol_type|type)"/) {
+    if (line ~ /^"monotonic_ns"/) {
         event_line = line
-        sub(/^"(event_type|protocol_type|type)"[[:space:]]*:[[:space:]]*"/, "", event_line)
-        split(event_line, event_pair, /"[[:space:]]*,[[:space:]]*"monotonic_ns"[[:space:]]*:[[:space:]]*/)
-        ty = event_pair[1]
-        mono = event_pair[2]
-        sub(/"$/, "", ty)
+        sub(/^"monotonic_ns"[[:space:]]*:[[:space:]]*/, "", event_line)
+        mono = event_line
         sub(/[^0-9].*/, "", mono)
+        source = (event_line ~ /"protocol_type"/ ? "vad" : "audio")
+        sub(/^.*"(protocol_type|type)"[[:space:]]*:[[:space:]]*"/, "", event_line)
+        ty = event_line
+        sub(/".*$/, "", ty)
         if (allowed_event(ty) && mono ~ /^[0-9]+$/) {
-            source = (ty ~ /^input_audio_buffer\./ ? "vad" : "audio")
             if (source == "vad" && mono + 0 > vad_ns + 0) {
                 vad_ns = mono + 0
                 event_count++
@@ -75,7 +76,7 @@ function save_pcm(idx, mono, pre_rms, pre_peak, pre_samples, vqe_rms, vqe_peak, 
         if (last_call0 != "" && call != last_call0) previous_index = -1
         next
     }
-    if (key == "interval_index") { current_index = value + 0; next }
+    if (key == "interval_index") { current_index = value + 0; pre_ready = vqe_ready = 0; section = ""; next }
     if (key == "interval_start_monotonic_ns") { current_mono = value; next }
     if (key == "rms_dbfs" || key == "peak_dbfs" || key == "samples") {
         if (section == "pre") {
@@ -85,15 +86,15 @@ function save_pcm(idx, mono, pre_rms, pre_peak, pre_samples, vqe_rms, vqe_peak, 
                 section_samples = value
                 pre_rms = section_rms; pre_peak = section_peak; pre_samples = section_samples
                 pre_index = current_index; pre_mono = current_mono; pre_ready = 1
+                if (vqe_ready) { save_pcm(current_index, current_mono, pre_rms, pre_peak, pre_samples, vqe_rms, vqe_peak, vqe_samples); pre_ready = vqe_ready = 0 }
             }
         } else if (section == "vqe") {
             if (key == "rms_dbfs") section_rms = value
             if (key == "peak_dbfs") section_peak = value
             if (key == "samples") {
                 section_samples = value
-                if (pre_ready && pre_index == current_index)
-                    save_pcm(current_index, pre_mono, pre_rms, pre_peak, pre_samples, section_rms, section_peak, section_samples)
-                pre_ready = 0
+                vqe_rms = section_rms; vqe_peak = section_peak; vqe_samples = section_samples; vqe_ready = 1
+                if (pre_ready && pre_index == current_index) { save_pcm(current_index, pre_mono, pre_rms, pre_peak, pre_samples, vqe_rms, vqe_peak, vqe_samples); pre_ready = vqe_ready = 0 }
             }
         }
         next
@@ -130,7 +131,7 @@ function save_pcm(idx, mono, pre_rms, pre_peak, pre_samples, vqe_rms, vqe_peak, 
         key == "capture_queue_high_water") value_map[key] = value
 }
 
-function val(key) { return value_map[key] == "" ? "null" : value_map[key] }
+function val(key, v) { v=value_map[key]; if (key ~ /^(phase|last_server_state|peer_state|ice_state)$/) return v=="" ? "unknown" : v; return (v ~ /^-?[0-9]+([.][0-9]+)?([eE][+-]?[0-9]+)?$/ || v=="true" || v=="false") ? v : "null" }
 
 BEGIN {
     vad_ns = vad_ns0 + 0; audio_ns = audio_ns0 + 0
@@ -139,9 +140,13 @@ BEGIN {
 }
 
 END {
-    call = val("calls"); if (call == "null") call = "0"
+    if (val("calls") !~ /^[0-9]+$/ || val("phase") !~ /^(idle|connecting|active|stopping)$/ || uptime_s !~ /^[0-9]+([.][0-9]+)?$/ || run_id == "" || utc == "") exit 2
+    if (gpio != "0" && gpio != "1") gpio = "\"unknown\""
+    call = val("calls")
     if (last_call0 != "" && call != last_call0) previous_index = -1
-    if (val("phase") == "active") {
+    if (val("microphone_frames") != "null" && val("microphone_frames")+0 < last_frames0+0) previous_index = -1
+    if (val("microphone_interval_total") != "null" && val("microphone_interval_total")+0 < last_total0+0) previous_index = -1
+    if (val("phase") == "active" || val("phase") == "idle" || val("phase") == "stopping") {
         for (i = 1; i <= pcm_count; i++) {
             idx = pcm_index[i] + 0
             if (idx <= previous_index) continue
@@ -181,5 +186,5 @@ END {
         out_seq++
         printf("{\"kind\":\"server_event\",\"seq\":%d,\"run_id\":\"%s\",\"call\":%s,\"source\":\"%s\",\"type\":\"%s\",\"monotonic_ns\":%s,\"observed_utc\":\"%s\"}\n", out_seq, run_id, call, event_sources[i], event_types[i], event_times[i], utc)
     }
-    printf("{\"kind\":\"cursor\",\"seq\":%d,\"run_id\":\"%s\",\"call\":%s,\"index\":%d,\"total\":%s,\"microphone_frames\":%s,\"vad_ns\":%s,\"audio_ns\":%s}\n", out_seq, run_id, call, latest_index, total, frames, vad_ns, audio_ns)
+    printf("{\"kind\":\"cursor\",\"seq\":%d,\"run_id\":\"%s\",\"call\":%s,\"index\":%d,\"total\":%s,\"microphone_frames\":%s,\"vad_ns\":%.0f,\"audio_ns\":%.0f}\n", out_seq, run_id, call, latest_index, total, frames, vad_ns, audio_ns)
 }

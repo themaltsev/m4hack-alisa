@@ -19,8 +19,8 @@ MAX_SEGMENT_BYTES=2097152
 ROTATIONS=3
 POLL_TICKS=20             # Native status at most every 2 seconds
 STATUS_TIMEOUT_TICKS=60   # kill a hung read-only status pipeline after 6 seconds
-TOKEN_PATTERN='"(phase|calls|agent_connected|sent|nonzero|microphone_frames|microphone_nonzero|muted_frames|microphone_read_errors|uplink_rejected|received|loop_overruns|max_encode_us|alsa_underruns|session_ready|server_session_initialized|microphone_interval_total|encode_calls|positive_results|zero_results|negative_results|encoded_payload_bytes_total|packet_count|payload_bytes|wire_bytes|sequence_gaps|timestamp_step_anomalies_expected_960|receiver_report_count|matching_report_blocks|malformed_rtcp_packets|packets_lost_cumulative|fraction_lost|jitter_rtp_ticks|bytes_sent|bytes_received|rtt_ms|data_channel_open|peer_state|ice_state|last_server_state|capture_datagram_samples|capture_datagram_bytes|capture_empty_reads|capture_odd_datagrams|capture_queue_discarded_samples|capture_zero_fill_samples|capture_input_blocks|capture_raw_sum_squares|capture_raw_samples|capture_raw_peak|capture_queue_high_water|interval_index|interval_start_monotonic_ns|rms_dbfs|peak_dbfs|samples)"[[:space:]]*:[[:space:]]*(-?[0-9]+([.][0-9]+)?|"[A-Za-z0-9_.-]+"|true|false)|"(pre_opus|vqe_output)"[[:space:]]*:[[:space:]]*\{'
-EVENT_PATTERN='"(event_type|protocol_type|type)"[[:space:]]*:[[:space:]]*"[A-Za-z0-9_.-]+"[[:space:]]*,[[:space:]]*"monotonic_ns"[[:space:]]*:[[:space:]]*[0-9]+'
+TOKEN_PATTERN='"(phase|calls|agent_connected|sent|nonzero|microphone_frames|microphone_nonzero|muted_frames|microphone_read_errors|uplink_rejected|received|loop_overruns|max_encode_us|alsa_underruns|session_ready|server_session_initialized|microphone_interval_total|encode_calls|positive_results|zero_results|negative_results|encoded_payload_bytes_total|packet_count|payload_bytes|wire_bytes|sequence_gaps|timestamp_step_anomalies_expected_960|receiver_report_count|matching_report_blocks|malformed_rtcp_packets|packets_lost_cumulative|fraction_lost|jitter_rtp_ticks|bytes_sent|bytes_received|rtt_ms|data_channel_open|peer_state|ice_state|last_server_state|capture_datagram_samples|capture_datagram_bytes|capture_empty_reads|capture_odd_datagrams|capture_queue_discarded_samples|capture_zero_fill_samples|capture_input_blocks|capture_raw_sum_squares|capture_raw_samples|capture_raw_peak|capture_queue_high_water|interval_index|interval_start_monotonic_ns|rms_dbfs|peak_dbfs|samples)"[[:space:]]*:[[:space:]]*(-?[0-9]+([.][0-9]+)?([eE][+-]?[0-9]+)?|"[A-Za-z0-9_.-]+"|true|false)|"(pre_opus|vqe_output)"[[:space:]]*:[[:space:]]*\{'
+EVENT_PATTERN='"monotonic_ns"[[:space:]]*:[[:space:]]*[0-9]+[[:space:]]*,[[:space:]]*("ready_sound_phase"[[:space:]]*:[[:space:]]*"[A-Za-z0-9_.-]+"[[:space:]]*,[[:space:]]*)?"(protocol_type|type)"[[:space:]]*:[[:space:]]*"[A-Za-z0-9_.-]+"|"monotonic_ns"[[:space:]]*:[[:space:]]*[0-9]+[[:space:]]*,[[:space:]]*"protocol_type"[[:space:]]*:[[:space:]]*"[A-Za-z0-9_.-]+"'
 
 mkdir -p "$BASE" || exit 1
 chmod 700 "$BASE"
@@ -171,21 +171,23 @@ while :; do
             if [ "$JOB_STATUS" -eq 0 ] && [ -s "$JOB_OUT" ]; then
                 cursor=$(tail -n 1 "$JOB_OUT")
                 new_call=$(printf '%s\n' "$cursor" | sed -n 's/.*"call":\([0-9][0-9]*\).*/\1/p')
-                new_index=$(printf '%s\n' "$cursor" | sed -n 's/.*"index":\([0-9][0-9]*\).*/\1/p')
+                new_index=$(printf '%s\n' "$cursor" | sed -n 's/.*"index":\(-\{0,1\}[0-9][0-9]*\).*/\1/p')
                 new_total=$(printf '%s\n' "$cursor" | sed -n 's/.*"total":\([0-9][0-9]*\).*/\1/p')
                 new_frames=$(printf '%s\n' "$cursor" | sed -n 's/.*"microphone_frames":\([0-9][0-9]*\).*/\1/p')
                 new_seq=$(printf '%s\n' "$cursor" | sed -n 's/.*"seq":\([0-9][0-9]*\).*/\1/p')
                 new_vad_ns=$(printf '%s\n' "$cursor" | sed -n 's/.*"vad_ns":\([0-9][0-9]*\).*/\1/p')
                 new_audio_ns=$(printf '%s\n' "$cursor" | sed -n 's/.*"audio_ns":\([0-9][0-9]*\).*/\1/p')
-                [ -n "$new_index" ] || new_index=0
+                [ -n "$new_index" ] || new_index=-1
+                case "$new_index" in -1) index_check=0 ;; *) index_check=$new_index ;; esac
                 [ -n "$new_total" ] || new_total=0
                 [ -n "$new_frames" ] || new_frames=0
                 [ -n "$new_vad_ns" ] || new_vad_ns=0
                 [ -n "$new_audio_ns" ] || new_audio_ns=0
-                case "$new_call:$new_index:$new_total:$new_frames:$new_seq:$new_vad_ns:$new_audio_ns" in *[!0-9:]*) new_call=; esac
+                case "$new_call:$index_check:$new_total:$new_frames:$new_seq:$new_vad_ns:$new_audio_ns" in *[!0-9:]*) new_call=; esac
                 if [ -n "$new_call" ]; then
+                    stalled=0
                     if [ -n "$LAST_CALL" ] && [ "$new_call" = "$LAST_CALL" ] && [ "$new_total" = "$LAST_TOTAL" ] && [ "$new_frames" -gt "$LAST_FRAMES" ] && [ "$STATUS_STALLED_REPORTED" -eq 0 ]; then
-                        append_raw "{\"kind\":\"pcm_interval_source_stalled\",\"seq\":$SEQ,\"run_id\":\"$RUN_ID\",\"utc\":\"$now_utc\",\"call\":$new_call,\"interval_total\":$new_total,\"microphone_frames_delta\":$((new_frames - LAST_FRAMES))}"
+                        stalled=1
                         STATUS_STALLED_REPORTED=1
                     fi
                     [ "$new_call" = "${LAST_CALL:-}" ] || STATUS_STALLED_REPORTED=0
@@ -194,6 +196,9 @@ while :; do
                     rotate_if_needed "$batch"
                     cat "$BASE/append.tmp" >> "$LOG"
                     [ "$new_seq" -ge "$SEQ" ] && SEQ=$((new_seq + 1))
+                    if [ "$stalled" -eq 1 ]; then
+                        append_raw "{\"kind\":\"pcm_interval_source_stalled\",\"seq\":$SEQ,\"run_id\":\"$RUN_ID\",\"utc\":\"$now_utc\",\"call\":$new_call,\"interval_total\":$new_total,\"microphone_frames_delta\":$((new_frames - LAST_FRAMES))}"
+                    fi
                     LAST_CALL=$new_call
                     LAST_INDEX=$new_index
                     LAST_TOTAL=$new_total
@@ -222,8 +227,8 @@ while :; do
 
     if [ -z "$JOB" ] && [ "$TICK" -ge "$NEXT_STATUS" ]; then
         refresh_clock
-        export BIN STATE FILTER SEQ LAST_INDEX LAST_CALL RUN_ID now_utc uptime gpio JOB_OUT LAST_VAD_NS LAST_AUDIO_NS TOKEN_PATTERN EVENT_PATTERN
-        busybox setsid /bin/sh -c '"$BIN" status "$STATE" 2>/dev/null | tr -d "\r\n" | busybox grep -oE "$TOKEN_PATTERN|$EVENT_PATTERN" | busybox awk -v seq0="$((SEQ - 1))" -v last_index0="${LAST_INDEX:--1}" -v last_call0="$LAST_CALL" -v vad_ns0="$LAST_VAD_NS" -v audio_ns0="$LAST_AUDIO_NS" -v run_id="$RUN_ID" -v utc="$now_utc" -v uptime_s="$uptime" -v gpio="$gpio" -f "$FILTER"' > "$JOB_OUT" 2>/dev/null &
+        export BIN STATE FILTER SEQ LAST_INDEX LAST_CALL RUN_ID now_utc uptime gpio JOB_OUT LAST_VAD_NS LAST_AUDIO_NS LAST_FRAMES LAST_TOTAL TOKEN_PATTERN EVENT_PATTERN
+        busybox setsid /bin/sh -c '"$BIN" status "$STATE" 2>/dev/null | tr -d "\r\n" | busybox grep -oE "$TOKEN_PATTERN|$EVENT_PATTERN" | busybox awk -v seq0="$((SEQ - 1))" -v last_index0="${LAST_INDEX:--1}" -v last_call0="$LAST_CALL" -v last_frames0="$LAST_FRAMES" -v last_total0="$LAST_TOTAL" -v vad_ns0="$LAST_VAD_NS" -v audio_ns0="$LAST_AUDIO_NS" -v run_id="$RUN_ID" -v utc="$now_utc" -v uptime_s="$uptime" -v gpio="$gpio" -f "$FILTER"' > "$JOB_OUT" 2>/dev/null &
         JOB=$!
         JOB_START=$TICK
         NEXT_STATUS=$((TICK + POLL_TICKS))
