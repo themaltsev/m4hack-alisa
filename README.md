@@ -25,6 +25,12 @@
 
 
 
+## Демонстрация работы
+
+[![Демонстрация M4Hack Alice — смотреть видео на YouTube](https://img.youtube.com/vi/uUqjB9trPPg/hqdefault.jpg)](https://www.youtube.com/shorts/uUqjB9trPPg)
+
+[▶ Смотреть видео на YouTube Shorts](https://www.youtube.com/shorts/uUqjB9trPPg)
+
 ## Контакты
 
 По всем вопросам, связанным с проектом, установкой и сотрудничеством, обращайтесь в Telegram: **[@iMalets](https://t.me/iMalets)**.
