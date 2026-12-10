@@ -18,7 +18,7 @@
 - **GPT Voice Native** — нативная интеграция голосового ассистента ChatGPT с возможностью автономной работы на колонке.
 - **GPT Voice Bridge** — интеграция голосового режима ChatGPT через внешний компьютер с двусторонней передачей аудио.
 
-Модули GPT Voice Native и GPT Voice Bridge разработаны на основе оригинального проекта [Alisa Voice](https://github.com/rison1337/Alisa-ChatGPT-voice-assistant) автора [@rison1337](https://github.com/rison1337) с последующей адаптацией, доработкой и интеграцией в экосистему M4Hack Alice.
+Модули GPT Voice Native и GPT Voice Bridge разработаны на основе оригинального проекта [Alisa Voice](https://github.com/rison1337/Alisa-ChatGPT-voice-assistant) автора [@rison1337](https://github.com/rison1337) с последующей адаптацией, доработкой и интеграцией в экосистему.
 
 Все модули объединены в единое программное решение с централизованным управлением, настройкой и диагностикой.
 
