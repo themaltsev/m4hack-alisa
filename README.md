@@ -16,9 +16,13 @@
 
 ### После установки в самой колонке будет такая панель 
 
+
 ### Настройка через браузер или лаунчер Windows (Linux / Mac в процессе)
 
+
 <img width="995" height="688" alt="image" src="https://github.com/user-attachments/assets/646ef519-6609-44e9-bb6f-bf909c46823f" />
+
+
 
 
 **Реализованные модули:**
